@@ -273,6 +273,13 @@ func TestFixDrivesAndCharges(t *testing.T) {
 	if n := countAddresses(t); n != 3 {
 		t.Fatalf("want 3 addresses, got %d", n)
 	}
+	var city, name string
+	if err := psql.Raw(`SELECT raw->>'city', name FROM addresses ORDER BY id LIMIT 1`).Row().Scan(&city, &name); err != nil {
+		t.Fatal(err)
+	}
+	if city != "Some City" || name != "Place 1000" {
+		t.Fatalf("address stored wrongly: raw city=%q name=%q", city, name)
+	}
 }
 
 // Southern / western hemisphere coordinates are negative and must be fixed too.
