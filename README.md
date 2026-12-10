@@ -36,7 +36,6 @@ After fixed:
 	teslamate-addr-fix:
       image: waynejz/teslamate-addr-fix
       restart: always
-      platform: linux/amd64
       environment:
 	    - PROXY=http://192.168.0.100:7890    # Set your HTTP proxy
         - DATABASE_USER=teslamate
@@ -103,7 +102,7 @@ After fixed:
 			teslamate psql user (default "teslamate")
 	```
 
-- Follow the instruction and start fixing. Run the program with arguments such as `./teslamate-addr-fix -password 123456` , and the log will be printed in `teslamate-addr-fix.log`
+- Follow the instruction and start fixing. Run the program with arguments such as `./teslamate-addr-fix -password 123456` , and the log will be printed to the console and appended to `teslamate-addr-fix.log` (change with `-logfile`, or `-logfile ""` to disable the file)
 
 - After the program finished, check your teslamate grafana drive graph if anything correct.
 
@@ -119,7 +118,7 @@ Of course you can use docker separately to run this tool, but since the tool has
 	```
 	docker pull waynejz/teslamate-addr-fix:latest
 
-	docker run --name 'teslamate-addr-fix' --platform 'linux/amd64' \
+	docker run --name 'teslamate-addr-fix' \
 	-e PROXY='http://192.168.0.100:7890' \ 
 	-e DATABASE_USER='teslamate' \
 	-e DATABASE_PASS='123456' \
@@ -143,13 +142,14 @@ Of course you can use docker separately to run this tool, but since the tool has
 	- OSM_TIMEOUT=5          # timeout of openstreetmap request (default 5 seconds)
 	- DATABASE_PORT=5432     # port of teslamate postgres (default 5432)
 	- INTERVAL=5             # interval for running in daemon mode (default 5 minutes)
+	- LOG_FILE=/app/fix.log  # also write logs to this file (default: stdout only)
 	```
 
 	After adjust, a restart is required to take effect.
 
 - Q: This program has no log output, is it running correctly?
 
-	A: If no broken address data to fix, then the program will not output any logs. You can check your drive graph.
+	A: Check the logs with `docker logs teslamate-addr-fix` (docker) or the console / `teslamate-addr-fix.log` (binary). A `started` line is printed on startup; after that, lines are only printed when an address is fixed or a lookup fails. If there is nothing to fix, nothing more is printed.
 
 - Q: The addresses have been fixed, why I still cannot see the drive map?
 

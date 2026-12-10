@@ -36,7 +36,6 @@
 	teslamate-addr-fix:
       image: waynejz/teslamate-addr-fix
       restart: always
-      platform: linux/amd64
       environment:
 	    - PROXY=http://192.168.0.100:7890    # 设置你的 HTTP 代理
         - DATABASE_USER=teslamate
@@ -104,7 +103,7 @@
 			teslamate psql user (default "teslamate")
 	```
 
-- 根据指示填充参数然后开始修复. 指定参数执行程序, 比如 `./teslamate-addr-fix -password 123456`, 然后日志将会输出在 `teslamate-addr-fix.log`
+- 根据指示填充参数然后开始修复. 指定参数执行程序, 比如 `./teslamate-addr-fix -password 123456`, 日志会输出到控制台, 并追加写入 `teslamate-addr-fix.log` (可用 `-logfile` 修改, `-logfile ""` 表示不写文件)
 
 - 当程序执行完成后, 查看 teslamate grafana 的 drive graph 检查是否修复.
 
@@ -120,7 +119,7 @@
 	```
 	docker pull waynejz/teslamate-addr-fix:latest
 
-	docker run --name 'teslamate-addr-fix' --platform 'linux/amd64' \
+	docker run --name 'teslamate-addr-fix' \
 	-e PROXY='http://192.168.0.100:7890' \ 
 	-e DATABASE_USER='teslamate' \
 	-e DATABASE_PASS='123456' \
@@ -144,13 +143,14 @@
 	- OSM_TIMEOUT=5          # openstreetmap 请求超时时间 (默认 5 秒)
 	- DATABASE_PORT=5432     # teslamate postgres 端口 (默认 5432)
 	- INTERVAL=5             # 后台模式的检查间隔 (默认 5 分钟)
+	- LOG_FILE=/app/fix.log  # 同时把日志写入该文件 (默认只输出到 stdout)
 	```
 
 	调整后, 必须重启以生效.
 
 - Q: 该程序没有日志输出, 运行正常吗?
 
-	A: 如果没有丢失地址的数据, 该程序不会有任何日志输出. 你可以检查你的 drive graph.
+	A: Docker 用 `docker logs teslamate-addr-fix` 查看日志, 二进制程序看控制台或 `teslamate-addr-fix.log`. 启动时会输出一行 `started`, 之后只有修复成功或查询失败时才会输出. 如果没有需要修复的数据, 就不会有更多输出.
 
 - Q: 地址都成功被修复了, 为什么我还是看不到 drive map?
 

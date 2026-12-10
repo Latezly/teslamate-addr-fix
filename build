@@ -1,17 +1,18 @@
 #!/bin/sh
+# Build the docker image from source (no local Go toolchain needed).
+#
+#   ./build          build for the local platform and load it into docker
+#   ./build --push   build for amd64, arm64 and arm/v7 and push to the registry
 
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o teslamate-addr-fix .
+set -e
 
-if [ $? != 0 ] 
-then
-	echo "[teslamate-addr-fix] go build failed"
-	exit 1
+IMAGE=waynejz/teslamate-addr-fix:latest
+PLATFORMS=linux/amd64,linux/arm64,linux/arm/v7
+
+if [ "$1" = "--push" ]; then
+	docker buildx build --platform "$PLATFORMS" -t "$IMAGE" --push .
+else
+	docker buildx build -t "$IMAGE" --load .
 fi
 
-docker build -t waynejz/teslamate-addr-fix:latest .
-
-if [ $? != 0 ] 
-then
-	echo "[teslamate-addr-fix] docker build failed"
-	exit 1
-fi
+echo "[teslamate-addr-fix] built $IMAGE"
