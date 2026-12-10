@@ -45,6 +45,7 @@ type OsmRevAddress struct {
 	DisplayName string                 `json:"display_name"`
 	Address     map[string]interface{} `json:"address"`
 	Boundingbox []string               `json:"boundingbox"`
+	Error       string                 `json:"error"`
 }
 
 // Nominatim usage policy allows at most 1 request per second; going faster
@@ -98,6 +99,14 @@ func getAddressByProxy(latitude, longitude float64) (*OsmRevAddress, error) {
 	err = json.Unmarshal(b, address)
 	if err != nil {
 		return nil, err
+	}
+	// Nominatim reports coordinates it cannot geocode (sea, remote areas)
+	// with HTTP 200 and an "error" field instead of an address.
+	if address.Error != "" {
+		return nil, fmt.Errorf("osm cannot geocode, lat=%.6f, lon=%.6f, error=%s", latitude, longitude, address.Error)
+	}
+	if address.OsmID == 0 || address.OsmType == "" {
+		return nil, fmt.Errorf("osm returned no osm object, lat=%.6f, lon=%.6f, body=%s", latitude, longitude, b)
 	}
 	return address, nil
 }

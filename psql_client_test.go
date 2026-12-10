@@ -344,3 +344,32 @@ func TestFailedCoordinateIsBackedOff(t *testing.T) {
 		t.Fatalf("end address should still be fixed: %+v", got)
 	}
 }
+
+// Nominatim answers unresolvable coordinates with HTTP 200 and an "error"
+// field. That must not create an empty address or link drives to it.
+func TestUnresolvableCoordinateIsNotSaved(t *testing.T) {
+	g := setupDB(t)
+	g.unresolvable[key(0.5, -160.5)] = true // middle of the Pacific
+	g.unresolvable[key(-60.5, -100.5)] = true
+	ocean1 := insertDrive(t, insertPosition(t, 0.5, -160.5), insertPosition(t, 39.9042, 116.4074))
+	ocean2 := insertDrive(t, insertPosition(t, -60.5, -100.5), insertPosition(t, 31.2304, 121.4737))
+
+	runFix(t)
+
+	var junk int64
+	if err := psql.Raw(`SELECT count(*) FROM addresses WHERE osm_id = 0 OR osm_type = '' OR display_name = ''`).Scan(&junk).Error; err != nil {
+		t.Fatal(err)
+	}
+	if junk != 0 {
+		t.Errorf("%d empty addresses were saved", junk)
+	}
+	for _, id := range []int64{ocean1, ocean2} {
+		got := getDrive(t, id)
+		if got.StartAddressID != nil {
+			t.Errorf("drive %d: start linked to address %d for an unresolvable coordinate", id, *got.StartAddressID)
+		}
+		if got.EndAddressID == nil {
+			t.Errorf("drive %d: end address should be fixed", id)
+		}
+	}
+}
