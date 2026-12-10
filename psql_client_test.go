@@ -115,6 +115,7 @@ type geoFake struct {
 	calls        map[string]int
 	unresolvable map[string]bool
 	broken       map[string]bool // answered with HTTP 500
+	status       int             // if set, every request is answered with this status
 	onCall       func(k string)  // called before answering, outside the lock
 }
 
@@ -130,6 +131,10 @@ func (g *geoFake) handle(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.calls[k]++
+	if g.status != 0 {
+		w.WriteHeader(g.status)
+		return
+	}
 	if g.broken[k] {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -242,10 +247,13 @@ func countAddresses(t *testing.T) int64 {
 	return n
 }
 
-// runFix runs one full repair round, the same way main does.
+// runFix runs one full repair round, the same way main does, and expects it
+// to succeed.
 func runFix(t *testing.T) {
 	t.Helper()
-	fixBrokenAddresses()
+	if err := fixBrokenAddresses(); err != nil {
+		t.Fatalf("fixBrokenAddresses: %v", err)
+	}
 }
 
 func TestFixDrivesAndCharges(t *testing.T) {
@@ -492,5 +500,55 @@ func TestDoesNotOverwriteConcurrentFix(t *testing.T) {
 
 	if got := getDrive(t, d); got.StartAddressID == nil || *got.StartAddressID != 800 {
 		t.Fatalf("start address overwritten: %+v", got)
+	}
+}
+
+// A database error aborts the round with an error and must not be blamed on
+// the coordinate (which would otherwise be skipped for an hour).
+func TestDatabaseErrorIsReportedNotBackedOff(t *testing.T) {
+	setupDB(t)
+	d := insertDrive(t, insertPosition(t, 39.9042, 116.4074), insertPosition(t, 31.2304, 121.4737))
+	mustExec(t, `ALTER TABLE addresses ADD CONSTRAINT test_reject CHECK (city <> 'Some City')`)
+	dropped := false
+	drop := func() {
+		if !dropped {
+			mustExec(t, `ALTER TABLE addresses DROP CONSTRAINT test_reject`)
+			dropped = true
+		}
+	}
+	defer drop()
+
+	if err := fixBrokenAddresses(); err == nil {
+		t.Fatal("want an error when the database rejects the insert")
+	}
+	if len(failedCoords) != 0 {
+		t.Fatalf("database error backed off coordinates: %v", failedCoords)
+	}
+
+	drop()
+	runFix(t)
+	if got := getDrive(t, d); got.StartAddressID == nil || got.EndAddressID == nil {
+		t.Fatalf("drive should be fixed on the next round: %+v", got)
+	}
+}
+
+// When OSM throttles (429) or blocks (403) us, stop the round instead of
+// sending more requests, and do not back off the coordinates.
+func TestRateLimitedStopsRound(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusForbidden} {
+		g := setupDB(t)
+		g.status = status
+		insertDrive(t, insertPosition(t, 39.9042, 116.4074), insertPosition(t, 31.2304, 121.4737))
+		insertDrive(t, insertPosition(t, 22.5431, 114.0579), insertPosition(t, 23.1291, 113.2644))
+
+		if err := fixBrokenAddresses(); err == nil {
+			t.Errorf("status %d: want an error", status)
+		}
+		if n := g.totalCalls(); n != 1 {
+			t.Errorf("status %d: want the round to stop after 1 request, got %d", status, n)
+		}
+		if len(failedCoords) != 0 {
+			t.Errorf("status %d: coordinates backed off: %v", status, failedCoords)
+		}
 	}
 }

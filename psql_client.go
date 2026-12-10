@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -96,48 +97,58 @@ type resolver struct {
 
 // addressFor returns the id of the address for the given position, inserting
 // a new address row when needed. It returns 0 when the position cannot be
-// resolved right now.
-func (r *resolver) addressFor(positionID int64) int64 {
+// resolved right now; such coordinates are backed off for failedRetryAfter.
+//
+// An error is returned only for problems that are not specific to this
+// position (database errors, OSM refusing us); the caller should end the
+// round.
+func (r *resolver) addressFor(positionID int64) (int64, error) {
 	if positionID <= 0 {
-		return 0
+		return 0, nil
 	}
 	pos := &Position{}
 	if err := r.db.Table("positions").Where("id = ?", positionID).First(pos).Error; err != nil {
-		log.Printf("position not found, id=%v, err=%v", positionID, err)
-		return 0
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Printf("position not found, id=%v", positionID)
+			return 0, nil
+		}
+		return 0, err
 	}
 	if !hasCoords(pos) {
-		return 0
+		return 0, nil
 	}
 
 	k := coordKey(pos)
 	if id, ok := r.cache[k]; ok {
-		return id
+		return id, nil
 	}
 	if until, ok := failedCoords[k]; ok && time.Now().Before(until) {
-		return 0
+		return 0, nil
 	}
 
-	id, err := r.lookupAndSave(pos)
+	osmAddr, err := getAddressByProxy(pos.Latitude, pos.Longitude)
+	if errors.Is(err, errOSMRefused) {
+		return 0, err
+	}
 	if err != nil {
-		log.Printf("resolve address failed, lat=%v, lon=%v, retry after %v, err=%v", pos.Latitude, pos.Longitude, failedRetryAfter, err)
+		log.Printf("get address from osm failed, lat=%v, lon=%v, retry after %v, err=%v", pos.Latitude, pos.Longitude, failedRetryAfter, err)
 		failedCoords[k] = time.Now().Add(failedRetryAfter)
 		r.cache[k] = 0
-		return 0
+		return 0, nil
 	}
 	delete(failedCoords, k)
-	r.cache[k] = id
-	return id
-}
 
-// lookupAndSave queries OSM for pos and returns the matching address id,
-// inserting the address if TeslaMate does not know it yet.
-func (r *resolver) lookupAndSave(pos *Position) (int64, error) {
-	osmAddr, err := getAddressByProxy(pos.Latitude, pos.Longitude)
+	id, err := r.saveAddress(osmAddr, pos)
 	if err != nil {
 		return 0, err
 	}
+	r.cache[k] = id
+	return id, nil
+}
 
+// saveAddress returns the id of the address matching osmAddr, inserting it if
+// TeslaMate does not know it yet.
+func (r *resolver) saveAddress(osmAddr *OsmRevAddress, pos *Position) (int64, error) {
 	existing := &Address{}
 	find := func() error {
 		return r.db.Table("addresses").Where("osm_id = ? AND osm_type = ?", osmAddr.OsmID, osmAddr.OsmType).Limit(1).Find(existing).Error
@@ -154,7 +165,7 @@ func (r *resolver) lookupAndSave(pos *Position) (int64, error) {
 	newAddr := newAddress(osmAddr, pos)
 	res := r.db.Table("addresses").Clauses(clause.OnConflict{DoNothing: true}).Create(newAddr)
 	if res.Error != nil {
-		return 0, res.Error
+		return 0, fmt.Errorf("insert address osm=%v/%v: %w", osmAddr.OsmType, osmAddr.OsmID, res.Error)
 	}
 	if res.RowsAffected == 0 {
 		if err := find(); err != nil {
@@ -216,15 +227,25 @@ func getOrNull(m map[string]interface{}, key string) sql.NullString {
 // setIfNull sets column to addressID on one row, unless TeslaMate has filled
 // it in the meantime. It is a single autocommitted statement, so no row
 // stays locked while OSM is being queried.
-func setIfNull(table, column string, rowID, addressID int64) {
+func setIfNull(table, column string, rowID, addressID int64) error {
 	res := psql.Table(table).Where("id = ? AND "+column+" IS NULL", rowID).Update(column, addressID)
 	if res.Error != nil {
-		log.Printf("update %v.%v failed, id=%v, err=%v", table, column, rowID, res.Error)
-		return
+		return fmt.Errorf("update %v.%v id=%v: %w", table, column, rowID, res.Error)
 	}
 	if res.RowsAffected > 0 {
 		log.Printf("fix address success, %v id=%v, %v=%v", table, rowID, column, addressID)
 	}
+	return nil
+}
+
+// fix resolves positionID and stores the address id in table.column of row
+// rowID.
+func (r *resolver) fix(table, column string, rowID, positionID int64) error {
+	id, err := r.addressFor(positionID)
+	if err != nil || id == 0 {
+		return err
+	}
+	return setIfNull(table, column, rowID, id)
 }
 
 // fixBrokenAddresses fills in missing start/end addresses of finished drives
@@ -235,6 +256,9 @@ func setIfNull(table, column string, rowID, addressID int64) {
 //
 // No transaction spans the round: OSM requests can take minutes in total,
 // and each fix is committed on its own so TeslaMate is never blocked.
+//
+// The round stops at the first database error or when OSM refuses requests;
+// fixes made up to that point are kept.
 func fixBrokenAddresses() error {
 	r := &resolver{db: psql, cache: map[string]int64{}}
 
@@ -243,17 +267,17 @@ func fixBrokenAddresses() error {
 		Where("(start_address_id IS NULL OR end_address_id IS NULL) AND end_date IS NOT NULL").
 		Order("id").Find(&drives).Error
 	if err != nil {
-		return err
+		return fmt.Errorf("list drives: %w", err)
 	}
 	for _, d := range drives {
 		if d.StartAddressID == 0 {
-			if id := r.addressFor(d.StartPositionID); id > 0 {
-				setIfNull("drives", "start_address_id", d.ID, id)
+			if err := r.fix("drives", "start_address_id", d.ID, d.StartPositionID); err != nil {
+				return err
 			}
 		}
 		if d.EndAddressID == 0 {
-			if id := r.addressFor(d.EndPositionID); id > 0 {
-				setIfNull("drives", "end_address_id", d.ID, id)
+			if err := r.fix("drives", "end_address_id", d.ID, d.EndPositionID); err != nil {
+				return err
 			}
 		}
 	}
@@ -263,11 +287,11 @@ func fixBrokenAddresses() error {
 		Where("address_id IS NULL AND end_date IS NOT NULL").
 		Order("id").Find(&charges).Error
 	if err != nil {
-		return err
+		return fmt.Errorf("list charging processes: %w", err)
 	}
 	for _, c := range charges {
-		if id := r.addressFor(c.PositionID); id > 0 {
-			setIfNull("charging_processes", "address_id", c.ID, id)
+		if err := r.fix("charging_processes", "address_id", c.ID, c.PositionID); err != nil {
+			return err
 		}
 	}
 	return nil

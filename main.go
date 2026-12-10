@@ -82,12 +82,18 @@ func main() {
 		log.SetOutput(os.Stdout)
 	}
 
-	fixBrokenAddresses()
+	runRound()
 
 	if interval > 0 {
 		for range time.Tick(time.Minute * time.Duration(interval)) {
-			fixBrokenAddresses()
+			runRound()
 		}
+	}
+}
+
+func runRound() {
+	if err := fixBrokenAddresses(); err != nil {
+		log.Printf("repair round stopped early, will retry next round: %v", err)
 	}
 }
 

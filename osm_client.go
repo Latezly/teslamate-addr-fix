@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,6 +49,10 @@ type OsmRevAddress struct {
 	Error       string                 `json:"error"`
 }
 
+// errOSMRefused means OSM throttled (429) or blocked (403) us. The current
+// round should stop: further requests would only make it worse.
+var errOSMRefused = errors.New("osm refused the request (rate limited or blocked)")
+
 // Nominatim usage policy allows at most 1 request per second; going faster
 // gets answered with HTTP 429.
 var minQueryInterval = time.Second
@@ -87,6 +92,9 @@ func getAddressByProxy(latitude, longitude float64) (*OsmRevAddress, error) {
 	}
 	defer rsp.Body.Close()
 
+	if rsp.StatusCode == http.StatusTooManyRequests || rsp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w, status=%d, url=%s", errOSMRefused, rsp.StatusCode, reqURL)
+	}
 	if rsp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("osm returns error status, status=%d, url=%s", rsp.StatusCode, reqURL)
 	}
