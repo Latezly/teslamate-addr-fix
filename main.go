@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strconv"
@@ -19,9 +20,10 @@ var (
 	db       string
 	password string
 	interval int
+	logFile  string
 )
 
-const logName = "teslamate-addr-fix.log"
+const defaultLogFile = "teslamate-addr-fix.log"
 
 const UA = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Mobile Safari/537.36"
 
@@ -36,6 +38,7 @@ func init() {
 	flag.StringVar(&db, "db", "teslamate", "teslamate psql database")
 	flag.StringVar(&password, "password", "", "teslamate psql password")
 	flag.IntVar(&interval, "interval", 0, "interval (minutes) for running in daemon mode")
+	flag.StringVar(&logFile, "logfile", defaultLogFile, "also append logs to this file (empty: stdout only)")
 }
 
 func loadEnvInDocker() {
@@ -52,6 +55,11 @@ func loadEnvInDocker() {
 	getEnvStr("DATABASE_PASS", &password)
 	getEnvInt("INTERVAL", &interval)
 
+	// In docker, log to stdout only so `docker logs` shows everything and
+	// the docker log driver takes care of rotation.
+	logFile = ""
+	getEnvStr("LOG_FILE", &logFile)
+
 	// below only for docker
 	if interval == 0 {
 		interval = 5
@@ -67,20 +75,15 @@ func main() {
 		return
 	}
 
+	setupLog()
+
 	if err := initPSql(host, port, user, password, db); err != nil {
-		panic(err)
+		log.Fatalf("connect to teslamate database failed: %v", err)
 	}
 	if err := initProxyCli(proxy, timeout); err != nil {
-		panic(err)
+		log.Fatalf("invalid proxy %q: %v", proxy, err)
 	}
-
-	log.SetFlags(log.LstdFlags | log.Lshortfile)
-	f, err := os.Create(logName)
-	if err == nil {
-		log.SetOutput(f)
-	} else {
-		log.SetOutput(os.Stdout)
-	}
+	log.Printf("started, db=%v@%v:%v/%v, interval=%v min", user, host, port, db, interval)
 
 	runRound()
 
@@ -89,6 +92,23 @@ func main() {
 			runRound()
 		}
 	}
+}
+
+// setupLog writes logs to stdout and, if logFile is set, appends them to
+// that file as well. The file is appended to rather than truncated, so logs
+// of earlier runs are kept.
+func setupLog() {
+	log.SetFlags(log.LstdFlags | log.Lshortfile)
+	log.SetOutput(os.Stdout)
+	if logFile == "" {
+		return
+	}
+	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		log.Printf("cannot open log file %v, logging to stdout only: %v", logFile, err)
+		return
+	}
+	log.SetOutput(io.MultiWriter(os.Stdout, f))
 }
 
 func runRound() {
