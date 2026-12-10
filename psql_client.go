@@ -66,6 +66,13 @@ type Address struct {
 	OsmType       string         `gorm:"column:osm_type"`
 }
 
+// hasCoords reports whether p holds a real coordinate. Negative values are
+// valid (southern / western hemisphere); only an all-zero position, which is
+// what an unset or missing position scans into, is treated as absent.
+func hasCoords(p *Position) bool {
+	return p.Latitude != 0 || p.Longitude != 0
+}
+
 func saveBrokenAddr() error {
 	return psql.Transaction(func(tx *gorm.DB) error {
 
@@ -118,7 +125,7 @@ func saveBrokenAddr() error {
 
 		// fix addresses by positions
 		for _, p := range positions {
-			if p.Latitude == 0 || p.Longitude == 0 {
+			if !hasCoords(p) {
 				continue
 			}
 			osmAddr, err := getAddressByProxy(p.Latitude, p.Longitude)
@@ -202,7 +209,7 @@ func fixAddrBroken() error {
 			if d.EndPositionID > 0 {
 				tx.Table("positions").Where("id = ?", d.EndPositionID).First(endPos)
 			}
-			if startPos.Latitude > 0 && startPos.Longitude > 0 {
+			if hasCoords(startPos) {
 				osmStartAddr, err := getAddressByProxy(startPos.Latitude, startPos.Longitude)
 				if err != nil {
 					log.Printf("get address from osm failed, lat=%v, lon=%v, err=%v", startPos.Latitude, startPos.Longitude, err.Error())
@@ -217,7 +224,7 @@ func fixAddrBroken() error {
 					}
 				}
 			}
-			if endPos.Latitude > 0 && endPos.Longitude > 0 {
+			if hasCoords(endPos) {
 				osmEndAddr, err := getAddressByProxy(endPos.Latitude, endPos.Longitude)
 				if err != nil {
 					log.Printf("get address from osm failed, lat=%v, lon=%v, err=%v", endPos.Latitude, endPos.Longitude, err.Error())
@@ -247,7 +254,7 @@ func fixAddrBroken() error {
 			if c.PositionID > 0 {
 				tx.Table("positions").Where("id = ?", c.PositionID).First(pos)
 			}
-			if pos.Latitude == 0 || pos.Longitude == 0 {
+			if !hasCoords(pos) {
 				continue
 			}
 			osmAddr, err := getAddressByProxy(pos.Latitude, pos.Longitude)

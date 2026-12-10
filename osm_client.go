@@ -49,7 +49,7 @@ type OsmRevAddress struct {
 
 // Nominatim usage policy allows at most 1 request per second; going faster
 // gets answered with HTTP 429.
-const minQueryInterval = time.Second
+var minQueryInterval = time.Second
 
 var (
 	rateMu    sync.Mutex

@@ -1,0 +1,284 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"sync"
+	"testing"
+
+	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+)
+
+// Minimal subset of the TeslaMate schema touched by this tool.
+const testSchema = `
+CREATE TABLE addresses (
+	id serial PRIMARY KEY,
+	display_name varchar(512),
+	latitude numeric(8,6),
+	longitude numeric(9,6),
+	name varchar(255),
+	house_number varchar(255),
+	road varchar(255),
+	neighbourhood varchar(255),
+	city varchar(255),
+	county varchar(255),
+	postcode varchar(255),
+	state varchar(255),
+	state_district varchar(255),
+	country varchar(255),
+	raw jsonb,
+	inserted_at timestamp NOT NULL,
+	updated_at timestamp NOT NULL,
+	osm_id bigint,
+	osm_type text
+);
+CREATE UNIQUE INDEX addresses_osm_id_osm_type_index ON addresses (osm_id, osm_type);
+CREATE TABLE positions (
+	id bigserial PRIMARY KEY,
+	date timestamp NOT NULL DEFAULT now(),
+	latitude numeric(8,6) NOT NULL,
+	longitude numeric(9,6) NOT NULL
+);
+CREATE TABLE drives (
+	id serial PRIMARY KEY,
+	start_date timestamp NOT NULL DEFAULT now(),
+	end_date timestamp,
+	start_position_id integer REFERENCES positions(id),
+	end_position_id integer REFERENCES positions(id),
+	start_address_id integer REFERENCES addresses(id),
+	end_address_id integer REFERENCES addresses(id)
+);
+CREATE TABLE charging_processes (
+	id serial PRIMARY KEY,
+	start_date timestamp NOT NULL DEFAULT now(),
+	end_date timestamp,
+	position_id integer NOT NULL REFERENCES positions(id),
+	address_id integer REFERENCES addresses(id)
+);
+`
+
+func freePort() (uint32, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return uint32(l.Addr().(*net.TCPAddr).Port), nil
+}
+
+func TestMain(m *testing.M) {
+	if os.Getenv("TEST_LOG") == "" {
+		log.SetOutput(io.Discard)
+	}
+	port, err := freePort()
+	if err != nil {
+		panic(err)
+	}
+	dir, err := os.MkdirTemp("", "teslamate-addr-fix-pg")
+	if err != nil {
+		panic(err)
+	}
+	pg := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
+		Port(port).
+		Username("teslamate").Password("secret").Database("teslamate").
+		RuntimePath(dir).
+		Logger(nil))
+	if err := pg.Start(); err != nil {
+		panic(err)
+	}
+	if err := initPSql("127.0.0.1", strconv.Itoa(int(port)), "teslamate", "secret", "teslamate"); err != nil {
+		pg.Stop()
+		panic(err)
+	}
+	if err := psql.Exec(testSchema).Error; err != nil {
+		pg.Stop()
+		panic(err)
+	}
+	code := m.Run()
+	pg.Stop()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// geoFake answers every coordinate with a distinct OSM object, unless the
+// coordinate is listed in unresolvable.
+type geoFake struct {
+	mu           sync.Mutex
+	ids          map[string]int
+	calls        map[string]int
+	unresolvable map[string]bool
+}
+
+func key(lat, lon float64) string { return fmt.Sprintf("%.6f,%.6f", lat, lon) }
+
+func (g *geoFake) handle(w http.ResponseWriter, r *http.Request) {
+	lat, _ := strconv.ParseFloat(r.URL.Query().Get("lat"), 64)
+	lon, _ := strconv.ParseFloat(r.URL.Query().Get("lon"), 64)
+	k := key(lat, lon)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls[k]++
+	if g.unresolvable[k] {
+		fmt.Fprint(w, `{"error":"Unable to geocode"}`)
+		return
+	}
+	id, ok := g.ids[k]
+	if !ok {
+		id = len(g.ids) + 1000
+		g.ids[k] = id
+	}
+	fmt.Fprintf(w, `{"place_id":%d,"osm_type":"way","osm_id":%d,"lat":"%f","lon":"%f",`+
+		`"display_name":"Place %d, Some Road, Some City","address":{"road":"Some Road","city":"Some City","country":"Testland"}}`,
+		id, id, lat, lon, id)
+}
+
+func (g *geoFake) totalCalls() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := 0
+	for _, c := range g.calls {
+		n += c
+	}
+	return n
+}
+
+// setupDB truncates all tables and installs a fresh fake geocoder without rate limiting.
+func setupDB(t *testing.T) *geoFake {
+	t.Helper()
+	if err := psql.Exec(`TRUNCATE drives, charging_processes, positions, addresses RESTART IDENTITY CASCADE`).Error; err != nil {
+		t.Fatal(err)
+	}
+	g := &geoFake{ids: map[string]int{}, calls: map[string]int{}, unresolvable: map[string]bool{}}
+	startFakeNominatim(t, &fakeNominatim{handler: g.handle})
+	old := minQueryInterval
+	minQueryInterval = 0
+	t.Cleanup(func() { minQueryInterval = old })
+	return g
+}
+
+func mustExec(t *testing.T, sql string, args ...interface{}) {
+	t.Helper()
+	if err := psql.Exec(sql, args...).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func insertPosition(t *testing.T, lat, lon float64) int64 {
+	t.Helper()
+	var id int64
+	if err := psql.Raw(`INSERT INTO positions (latitude, longitude) VALUES (?, ?) RETURNING id`, lat, lon).Scan(&id).Error; err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// insertDrive creates a finished drive without addresses.
+func insertDrive(t *testing.T, startPos, endPos int64) int64 {
+	t.Helper()
+	var id int64
+	if err := psql.Raw(`INSERT INTO drives (start_date, end_date, start_position_id, end_position_id)
+		VALUES (now() - interval '1 hour', now(), ?, ?) RETURNING id`, startPos, endPos).Scan(&id).Error; err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func insertCharge(t *testing.T, pos int64) int64 {
+	t.Helper()
+	var id int64
+	if err := psql.Raw(`INSERT INTO charging_processes (start_date, end_date, position_id)
+		VALUES (now() - interval '1 hour', now(), ?) RETURNING id`, pos).Scan(&id).Error; err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+type driveAddrs struct {
+	StartAddressID *int64
+	EndAddressID   *int64
+}
+
+func getDrive(t *testing.T, id int64) driveAddrs {
+	t.Helper()
+	var d driveAddrs
+	if err := psql.Raw(`SELECT start_address_id, end_address_id FROM drives WHERE id = ?`, id).Scan(&d).Error; err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func getChargeAddr(t *testing.T, id int64) *int64 {
+	t.Helper()
+	var a *int64
+	if err := psql.Raw(`SELECT address_id FROM charging_processes WHERE id = ?`, id).Scan(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func countAddresses(t *testing.T) int64 {
+	t.Helper()
+	var n int64
+	if err := psql.Raw(`SELECT count(*) FROM addresses`).Scan(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// runFix runs one full repair round, the same way main does.
+func runFix(t *testing.T) {
+	t.Helper()
+	saveBrokenAddr()
+	fixAddrBroken()
+}
+
+func TestFixDrivesAndCharges(t *testing.T) {
+	setupDB(t)
+	d := insertDrive(t, insertPosition(t, 39.9042, 116.4074), insertPosition(t, 31.2304, 121.4737))
+	c := insertCharge(t, insertPosition(t, 22.5431, 114.0579))
+
+	runFix(t)
+
+	got := getDrive(t, d)
+	if got.StartAddressID == nil || got.EndAddressID == nil {
+		t.Fatalf("drive addresses not fixed: %+v", got)
+	}
+	if getChargeAddr(t, c) == nil {
+		t.Fatal("charge address not fixed")
+	}
+	if n := countAddresses(t); n != 3 {
+		t.Fatalf("want 3 addresses, got %d", n)
+	}
+}
+
+// Southern / western hemisphere coordinates are negative and must be fixed too.
+func TestFixNegativeCoordinates(t *testing.T) {
+	setupDB(t)
+	cases := [][4]float64{
+		{-33.8688, 151.2093, -37.8136, 144.9631}, // Sydney -> Melbourne
+		{40.7128, -74.0060, 42.3601, -71.0589},   // New York -> Boston
+		{-22.9068, -43.1729, -23.5505, -46.6333}, // Rio -> Sao Paulo
+	}
+	var drives []int64
+	for _, c := range cases {
+		drives = append(drives, insertDrive(t, insertPosition(t, c[0], c[1]), insertPosition(t, c[2], c[3])))
+	}
+	ch := insertCharge(t, insertPosition(t, -33.8688, 151.2093))
+
+	runFix(t)
+
+	for i, id := range drives {
+		got := getDrive(t, id)
+		if got.StartAddressID == nil || got.EndAddressID == nil {
+			t.Errorf("case %d: drive addresses not fixed: %+v", i, got)
+		}
+	}
+	if getChargeAddr(t, ch) == nil {
+		t.Error("charge address not fixed")
+	}
+}
