@@ -6,12 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 )
 
-const (
-	osmReverseURL = "https://nominatim.openstreetmap.org/reverse?lat=%.6f&lon=%.6f&format=json"
-)
+// osmReverseURL is a variable so tests can point it at a local server.
+var osmReverseURL = "https://nominatim.openstreetmap.org/reverse?lat=%.6f&lon=%.6f&format=json"
 
 var cli *http.Client
 
@@ -47,14 +47,29 @@ type OsmRevAddress struct {
 	Boundingbox []string               `json:"boundingbox"`
 }
 
-var lastQuery time.Time = time.Now()
+// Nominatim usage policy allows at most 1 request per second; going faster
+// gets answered with HTTP 429.
+const minQueryInterval = time.Second
+
+var (
+	rateMu    sync.Mutex
+	lastQuery time.Time
+)
+
+// waitRateLimit blocks until at least minQueryInterval has passed since the
+// previous request started, then records the start of the next one.
+func waitRateLimit() {
+	rateMu.Lock()
+	defer rateMu.Unlock()
+	if wait := minQueryInterval - time.Since(lastQuery); wait > 0 {
+		time.Sleep(wait)
+	}
+	lastQuery = time.Now()
+}
 
 func getAddressByProxy(latitude, longitude float64) (*OsmRevAddress, error) {
 
-	if time.Now().Sub(lastQuery) < time.Second { // since osm banned frequent use HTTP 429
-		time.Sleep(time.Second)
-		lastQuery = time.Now()
-	}
+	waitRateLimit()
 
 	reqURL := fmt.Sprintf(osmReverseURL, latitude, longitude)
 
