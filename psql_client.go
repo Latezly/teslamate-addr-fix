@@ -73,107 +73,114 @@ func hasCoords(p *Position) bool {
 	return p.Latitude != 0 || p.Longitude != 0
 }
 
-func saveBrokenAddr() error {
-	return psql.Transaction(func(tx *gorm.DB) error {
+func coordKey(p *Position) string {
+	return fmt.Sprintf("%.6f,%.6f", p.Latitude, p.Longitude)
+}
 
-		// find drive graph broken addresses
-		var drives []*Drive
-		err := tx.Table("drives").Where("start_address_id IS NULL").Or("end_address_id IS NULL").Find(&drives).Error
-		if err != nil {
-			return err
-		}
+// failedRetryAfter is how long a coordinate whose lookup failed is skipped
+// before it is tried again, so daemon mode does not hammer OSM every round
+// with coordinates it cannot resolve.
+var failedRetryAfter = time.Hour
 
-		positions := []*Position{}
-		for _, d := range drives {
-			startPos, endPos := &Position{}, &Position{}
+// failedCoords remembers coordinates whose lookup failed, keyed by coordKey,
+// with the time they may be retried. It persists across daemon rounds.
+var failedCoords = map[string]time.Time{}
 
-			if d.StartPositionID > 0 {
-				if err := tx.Table("positions").Where("id = ?", d.StartPositionID).First(startPos).Error; err != nil {
-					log.Printf("start position not found, id=%v, drive=%+v", d.StartPositionID, d)
-				} else {
-					positions = append(positions, startPos)
-				}
-			}
+// resolver turns positions into address ids during one repair round, looking
+// up each distinct coordinate at most once.
+type resolver struct {
+	tx    *gorm.DB
+	cache map[string]int64 // coordKey -> address id, 0 if unresolved this round
+}
 
-			if d.EndPositionID > 0 {
-				if err := tx.Table("positions").Where("id = ?", d.EndPositionID).First(endPos).Error; err != nil {
-					log.Printf("end position not found, id=%v, drive=%+v", d.EndPositionID, d)
-				} else {
-					positions = append(positions, endPos)
-				}
-			}
-		}
+// addressFor returns the id of the address for the given position, inserting
+// a new address row when needed. It returns 0 when the position cannot be
+// resolved right now.
+func (r *resolver) addressFor(positionID int64) int64 {
+	if positionID <= 0 {
+		return 0
+	}
+	pos := &Position{}
+	if err := r.tx.Table("positions").Where("id = ?", positionID).First(pos).Error; err != nil {
+		log.Printf("position not found, id=%v, err=%v", positionID, err)
+		return 0
+	}
+	if !hasCoords(pos) {
+		return 0
+	}
 
-		// find charge graph broken addresses
-		var charges []*ChargingProcess
-		err = tx.Table("charging_processes").Where("address_id IS NULL").Find(&charges).Error
-		if err != nil {
-			return err
-		}
+	k := coordKey(pos)
+	if id, ok := r.cache[k]; ok {
+		return id
+	}
+	if until, ok := failedCoords[k]; ok && time.Now().Before(until) {
+		return 0
+	}
 
-		for _, c := range charges {
-			if c.PositionID == 0 {
-				continue
-			}
-			pos := &Position{}
-			if err := tx.Table("positions").Where("id = ?", c.PositionID).First(pos).Error; err != nil {
-				log.Printf("charge position not found, id=%v, charge=%+v", c.PositionID, c)
-			} else {
-				positions = append(positions, pos)
-			}
-		}
+	id, err := r.lookupAndSave(pos)
+	if err != nil {
+		log.Printf("resolve address failed, lat=%v, lon=%v, retry after %v, err=%v", pos.Latitude, pos.Longitude, failedRetryAfter, err)
+		failedCoords[k] = time.Now().Add(failedRetryAfter)
+		r.cache[k] = 0
+		return 0
+	}
+	delete(failedCoords, k)
+	r.cache[k] = id
+	return id
+}
 
-		// fix addresses by positions
-		for _, p := range positions {
-			if !hasCoords(p) {
-				continue
-			}
-			osmAddr, err := getAddressByProxy(p.Latitude, p.Longitude)
-			if err != nil {
-				log.Printf("get address from osm failed, lat=%v, lon=%v, err=%v", p.Latitude, p.Longitude, err.Error())
-				continue
-			}
+// lookupAndSave queries OSM for pos and returns the matching address id,
+// inserting the address if TeslaMate does not know it yet.
+func (r *resolver) lookupAndSave(pos *Position) (int64, error) {
+	osmAddr, err := getAddressByProxy(pos.Latitude, pos.Longitude)
+	if err != nil {
+		return 0, err
+	}
 
-			var exist int64
-			tx.Table("addresses").Where("osm_id = ?", osmAddr.OsmID).Where("osm_type = ?", osmAddr.OsmType).Count(&exist)
-			if exist > 0 {
-				continue
-			}
+	existing := &Address{}
+	err = r.tx.Table("addresses").Where("osm_id = ? AND osm_type = ?", osmAddr.OsmID, osmAddr.OsmType).Limit(1).Find(existing).Error
+	if err != nil {
+		return 0, err
+	}
+	if existing.ID > 0 {
+		return existing.ID, nil
+	}
 
-			dnames := strings.Split(osmAddr.DisplayName, ",")
-			var name string
-			if len(dnames) > 0 {
-				name = strings.TrimSpace(dnames[0])
-			}
-			raw, _ := json.Marshal(osmAddr.Address)
-			newAddr := &Address{
-				DisplayName:   osmAddr.DisplayName,
-				Latitude:      p.Latitude,
-				Longitude:     p.Longitude,
-				Name:          name,
-				HouseNumber:   getOrNull(osmAddr.Address, "housenumber"),
-				Road:          getOrNull(osmAddr.Address, "road"),
-				Neighbourhood: getOrNull(osmAddr.Address, "neighbourhood"),
-				City:          getOrNull(osmAddr.Address, "city"),
-				County:        getOrNull(osmAddr.Address, "county"),
-				Postcode:      getOrNull(osmAddr.Address, "postcode"),
-				State:         getOrNull(osmAddr.Address, "state"),
-				StateDistrict: getOrNull(osmAddr.Address, "state_district"),
-				Country:       getOrNull(osmAddr.Address, "country"),
-				Raw:           raw,
-				InsertedAt:    time.Now(),
-				UpdatedAt:     time.Now(),
-				OsmID:         int64(osmAddr.OsmID),
-				OsmType:       osmAddr.OsmType,
-			}
+	newAddr := newAddress(osmAddr, pos)
+	if err := r.tx.Table("addresses").Create(newAddr).Error; err != nil {
+		return 0, err
+	}
+	log.Printf("save address success, id=%v, osm=%v/%v, name=%v", newAddr.ID, newAddr.OsmType, newAddr.OsmID, newAddr.DisplayName)
+	return newAddr.ID, nil
+}
 
-			err = tx.Table("addresses").Create(newAddr).Error
-			if err == nil {
-				log.Printf("save address success, addr=%+v", newAddr)
-			}
-		}
-		return nil
-	})
+func newAddress(osmAddr *OsmRevAddress, pos *Position) *Address {
+	var name string
+	if dnames := strings.Split(osmAddr.DisplayName, ","); len(dnames) > 0 {
+		name = strings.TrimSpace(dnames[0])
+	}
+	raw, _ := json.Marshal(osmAddr.Address)
+	now := time.Now()
+	return &Address{
+		DisplayName:   osmAddr.DisplayName,
+		Latitude:      pos.Latitude,
+		Longitude:     pos.Longitude,
+		Name:          name,
+		HouseNumber:   getOrNull(osmAddr.Address, "housenumber"),
+		Road:          getOrNull(osmAddr.Address, "road"),
+		Neighbourhood: getOrNull(osmAddr.Address, "neighbourhood"),
+		City:          getOrNull(osmAddr.Address, "city"),
+		County:        getOrNull(osmAddr.Address, "county"),
+		Postcode:      getOrNull(osmAddr.Address, "postcode"),
+		State:         getOrNull(osmAddr.Address, "state"),
+		StateDistrict: getOrNull(osmAddr.Address, "state_district"),
+		Country:       getOrNull(osmAddr.Address, "country"),
+		Raw:           raw,
+		InsertedAt:    now,
+		UpdatedAt:     now,
+		OsmID:         int64(osmAddr.OsmID),
+		OsmType:       osmAddr.OsmType,
+	}
 }
 
 func getOrNull(m map[string]interface{}, key string) sql.NullString {
@@ -191,84 +198,44 @@ func getOrNull(m map[string]interface{}, key string) sql.NullString {
 	}
 }
 
-func fixAddrBroken() error {
+// fixBrokenAddresses fills in missing start/end addresses of drives and
+// missing addresses of charging processes. Only the missing fields are looked
+// up, and every distinct coordinate is sent to OSM at most once per round.
+func fixBrokenAddresses() error {
 	return psql.Transaction(func(tx *gorm.DB) error {
+		r := &resolver{tx: tx, cache: map[string]int64{}}
 
-		// fix drives
 		var drives []*Drive
 		err := tx.Table("drives").Where("start_address_id IS NULL").Or("end_address_id IS NULL").Find(&drives).Error
 		if err != nil {
 			return err
 		}
 		for _, d := range drives {
-			startPos, endPos := &Position{}, &Position{}
-
-			if d.StartPositionID > 0 {
-				tx.Table("positions").Where("id = ?", d.StartPositionID).First(startPos)
-			}
-			if d.EndPositionID > 0 {
-				tx.Table("positions").Where("id = ?", d.EndPositionID).First(endPos)
-			}
-			if hasCoords(startPos) {
-				osmStartAddr, err := getAddressByProxy(startPos.Latitude, startPos.Longitude)
-				if err != nil {
-					log.Printf("get address from osm failed, lat=%v, lon=%v, err=%v", startPos.Latitude, startPos.Longitude, err.Error())
-					continue
-				}
-				startAddr := &Address{}
-				tx.Table("addresses").Where("osm_id = ?", osmStartAddr.OsmID).Where("osm_type = ?", osmStartAddr.OsmType).First(startAddr)
-				if startAddr.ID > 0 {
-					err := tx.Table("drives").Where("id = ?", d.ID).Update("start_address_id", startAddr.ID).Error
-					if err == nil {
-						log.Printf("fix address success, drives id=%v, fix start addr=%v", d.ID, startAddr.DisplayName)
+			if d.StartAddressID == 0 {
+				if id := r.addressFor(d.StartPositionID); id > 0 {
+					if err := tx.Table("drives").Where("id = ?", d.ID).Update("start_address_id", id).Error; err == nil {
+						log.Printf("fix address success, drive id=%v, start address id=%v", d.ID, id)
 					}
 				}
 			}
-			if hasCoords(endPos) {
-				osmEndAddr, err := getAddressByProxy(endPos.Latitude, endPos.Longitude)
-				if err != nil {
-					log.Printf("get address from osm failed, lat=%v, lon=%v, err=%v", endPos.Latitude, endPos.Longitude, err.Error())
-					continue
-				}
-				endAddr := &Address{}
-				tx.Table("addresses").Where("osm_id = ?", osmEndAddr.OsmID).Where("osm_type = ?", osmEndAddr.OsmType).First(endAddr)
-				if endAddr.ID > 0 {
-					err := tx.Table("drives").Where("id = ?", d.ID).Update("end_address_id", endAddr.ID).Error
-					if err == nil {
-						log.Printf("fix address success, drives id=%v, fix end addr=%v", d.ID, endAddr.DisplayName)
+			if d.EndAddressID == 0 {
+				if id := r.addressFor(d.EndPositionID); id > 0 {
+					if err := tx.Table("drives").Where("id = ?", d.ID).Update("end_address_id", id).Error; err == nil {
+						log.Printf("fix address success, drive id=%v, end address id=%v", d.ID, id)
 					}
 				}
 			}
 		}
 
-		// fix charges
 		var charges []*ChargingProcess
 		err = tx.Table("charging_processes").Where("address_id IS NULL").Find(&charges).Error
 		if err != nil {
 			return err
 		}
-
 		for _, c := range charges {
-			pos := &Position{}
-
-			if c.PositionID > 0 {
-				tx.Table("positions").Where("id = ?", c.PositionID).First(pos)
-			}
-			if !hasCoords(pos) {
-				continue
-			}
-			osmAddr, err := getAddressByProxy(pos.Latitude, pos.Longitude)
-			if err != nil {
-				log.Printf("get address from osm failed, lat=%v, lon=%v, err=%v", pos.Latitude, pos.Longitude, err.Error())
-				continue
-			}
-
-			addr := &Address{}
-			tx.Table("addresses").Where("osm_id = ?", osmAddr.OsmID).Where("osm_type = ?", osmAddr.OsmType).First(addr)
-			if addr.ID > 0 {
-				err := tx.Table("charging_processes").Where("id = ?", c.ID).Update("address_id", addr.ID).Error
-				if err == nil {
-					log.Printf("fix address success, charge id=%v, fix addr=%v", c.ID, addr.DisplayName)
+			if id := r.addressFor(c.PositionID); id > 0 {
+				if err := tx.Table("charging_processes").Where("id = ?", c.ID).Update("address_id", id).Error; err == nil {
+					log.Printf("fix address success, charge id=%v, address id=%v", c.ID, id)
 				}
 			}
 		}

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 )
@@ -112,6 +113,7 @@ type geoFake struct {
 	ids          map[string]int
 	calls        map[string]int
 	unresolvable map[string]bool
+	broken       map[string]bool // answered with HTTP 500
 }
 
 func key(lat, lon float64) string { return fmt.Sprintf("%.6f,%.6f", lat, lon) }
@@ -123,6 +125,10 @@ func (g *geoFake) handle(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.calls[k]++
+	if g.broken[k] {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	if g.unresolvable[k] {
 		fmt.Fprint(w, `{"error":"Unable to geocode"}`)
 		return
@@ -153,8 +159,9 @@ func setupDB(t *testing.T) *geoFake {
 	if err := psql.Exec(`TRUNCATE drives, charging_processes, positions, addresses RESTART IDENTITY CASCADE`).Error; err != nil {
 		t.Fatal(err)
 	}
-	g := &geoFake{ids: map[string]int{}, calls: map[string]int{}, unresolvable: map[string]bool{}}
+	g := &geoFake{ids: map[string]int{}, calls: map[string]int{}, unresolvable: map[string]bool{}, broken: map[string]bool{}}
 	startFakeNominatim(t, &fakeNominatim{handler: g.handle})
+	failedCoords = map[string]time.Time{}
 	old := minQueryInterval
 	minQueryInterval = 0
 	t.Cleanup(func() { minQueryInterval = old })
@@ -233,8 +240,7 @@ func countAddresses(t *testing.T) int64 {
 // runFix runs one full repair round, the same way main does.
 func runFix(t *testing.T) {
 	t.Helper()
-	saveBrokenAddr()
-	fixAddrBroken()
+	fixBrokenAddresses()
 }
 
 func TestFixDrivesAndCharges(t *testing.T) {
@@ -280,5 +286,61 @@ func TestFixNegativeCoordinates(t *testing.T) {
 	}
 	if getChargeAddr(t, ch) == nil {
 		t.Error("charge address not fixed")
+	}
+}
+
+// Each missing coordinate is looked up exactly once per round.
+func TestOneRequestPerMissingCoordinate(t *testing.T) {
+	g := setupDB(t)
+	home := insertPosition(t, 39.9042, 116.4074)
+	work := insertPosition(t, 39.9890, 116.3069)
+	insertDrive(t, home, work)
+	insertDrive(t, work, home) // same coordinates again
+	insertCharge(t, home)
+
+	runFix(t)
+
+	if n := g.totalCalls(); n != 2 {
+		t.Fatalf("want 2 OSM requests (2 distinct coordinates), got %d: %v", n, g.calls)
+	}
+}
+
+// When only one end of a drive is missing, only that end is looked up.
+func TestOnlyMissingEndIsQueried(t *testing.T) {
+	g := setupDB(t)
+	start := insertPosition(t, 39.9042, 116.4074)
+	end := insertPosition(t, 31.2304, 121.4737)
+	d := insertDrive(t, start, end)
+	mustExec(t, `INSERT INTO addresses (id, display_name, inserted_at, updated_at, osm_id, osm_type)
+		VALUES (500, 'already known', now(), now(), 1, 'node')`)
+	mustExec(t, `UPDATE drives SET start_address_id = 500 WHERE id = ?`, d)
+
+	runFix(t)
+
+	if g.calls[key(39.9042, 116.4074)] != 0 {
+		t.Errorf("start coordinate was queried although its address is present")
+	}
+	got := getDrive(t, d)
+	if got.StartAddressID == nil || *got.StartAddressID != 500 || got.EndAddressID == nil {
+		t.Fatalf("unexpected drive addresses: %+v", got)
+	}
+}
+
+// A coordinate whose lookup failed is not retried on every daemon round.
+func TestFailedCoordinateIsBackedOff(t *testing.T) {
+	g := setupDB(t)
+	bad := key(10.5, 20.5)
+	g.broken[bad] = true
+	d := insertDrive(t, insertPosition(t, 10.5, 20.5), insertPosition(t, 31.2304, 121.4737))
+
+	runFix(t)
+	runFix(t)
+	runFix(t)
+
+	if n := g.calls[bad]; n != 1 {
+		t.Fatalf("failing coordinate queried %d times over 3 rounds, want 1", n)
+	}
+	if got := getDrive(t, d); got.EndAddressID == nil {
+		t.Fatalf("end address should still be fixed: %+v", got)
 	}
 }
