@@ -249,6 +249,9 @@ func fieldsFromOsm(o *OsmRevAddress) addressFields {
 
 func newAddress(osmAddr *OsmRevAddress, pos *Position) *Address {
 	f := fieldsFromOsm(osmAddr)
+	if fillNames && needsFallbackName(f) {
+		f.Name = fallbackName(f)
+	}
 	raw := []byte(osmAddr.Raw)
 	if len(raw) == 0 {
 		raw, _ = json.Marshal(osmAddr.Address)

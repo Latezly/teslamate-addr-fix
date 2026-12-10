@@ -50,6 +50,7 @@ func init() {
 	flag.StringVar(&logFile, "logfile", defaultLogFile, "also append logs to this file (empty: stdout only)")
 	flag.BoolVar(&retranslate, "retranslate", false, "one-off: look up all existing addresses again in the -lang language, rewrite their text, then exit")
 	flag.BoolVar(&relink, "relink", false, "with -retranslate: point addresses whose OSM object was replaced at the new object instead of skipping them")
+	flag.BoolVar(&fillNames, "fill-names", false, "give addresses without name, road and house number (shown as just the district in Grafana) a name from their area")
 	flag.BoolVar(&dryRun, "dry-run", false, "with -retranslate: only log what would change, write nothing")
 }
 
@@ -67,6 +68,7 @@ func loadEnvInDocker() {
 	getEnvStr("DATABASE_NAME", &db)
 	getEnvStr("DATABASE_PASS", &password)
 	getEnvInt("INTERVAL", &interval)
+	getEnvBool("FILL_NAMES", &fillNames)
 
 	// In docker, log to stdout only so `docker logs` shows everything and
 	// the docker log driver takes care of rotation.
@@ -110,7 +112,7 @@ func main() {
 		return
 	}
 
-	log.Printf("started, db=%v@%v:%v/%v, interval=%v min, language=%q", user, host, port, db, interval, lang)
+	log.Printf("started, db=%v@%v:%v/%v, interval=%v min, language=%q, fill_names=%v", user, host, port, db, interval, lang, fillNames)
 
 	runRound()
 
@@ -157,11 +159,24 @@ func runRound() {
 	if err := fixBrokenAddresses(); err != nil {
 		log.Printf("repair round stopped early, will retry next round: %v", err)
 	}
+	if fillNames {
+		if _, err := fillMissingNames(); err != nil {
+			log.Printf("filling names failed, will retry next round: %v", err)
+		}
+	}
 }
 
 func getEnvStr(env string, str *string) {
 	if val := os.Getenv(env); val != "" {
 		*str = val
+	}
+}
+
+func getEnvBool(env string, b *bool) {
+	if val := os.Getenv(env); val != "" {
+		if v, err := strconv.ParseBool(val); err == nil {
+			*b = v
+		}
 	}
 }
 

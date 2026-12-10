@@ -24,6 +24,7 @@ type storedAddress struct {
 	Longitude     float64        `gorm:"column:longitude"`
 	DisplayName   string         `gorm:"column:display_name"`
 	Name          sql.NullString `gorm:"column:name"`
+	HouseNumber   sql.NullString `gorm:"column:house_number"`
 	Road          sql.NullString `gorm:"column:road"`
 	Neighbourhood sql.NullString `gorm:"column:neighbourhood"`
 	City          sql.NullString `gorm:"column:city"`
@@ -31,6 +32,7 @@ type storedAddress struct {
 	State         sql.NullString `gorm:"column:state"`
 	StateDistrict sql.NullString `gorm:"column:state_district"`
 	Country       sql.NullString `gorm:"column:country"`
+	Postcode      sql.NullString `gorm:"column:postcode"`
 }
 
 // translatedColumns lists the columns rewritten in the new language: the
@@ -227,6 +229,7 @@ func retranslateAddresses(dryRun, relink bool) (retranslateStats, error) {
 			}
 
 			f := fieldsFromOsm(place)
+			f.Name = chooseName(a.Name, f)
 			if !a.differsFrom(f) {
 				st.Unchanged++
 				continue
@@ -272,6 +275,7 @@ func relinkAddress(a *storedAddress, place *OsmRevAddress, dryRun bool) (bool, e
 	}
 
 	f := fieldsFromOsm(place)
+	f.Name = chooseName(a.Name, f)
 	if dryRun {
 		log.Printf("address id=%d would be relinked %s -> %s: %s", a.ID, from, to, strings.Join(fieldChanges(a, f), ", "))
 		return true, nil

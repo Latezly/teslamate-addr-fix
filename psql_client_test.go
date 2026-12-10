@@ -257,6 +257,11 @@ func runFix(t *testing.T) {
 	if err := fixBrokenAddresses(); err != nil {
 		t.Fatalf("fixBrokenAddresses: %v", err)
 	}
+	if fillNames {
+		if _, err := fillMissingNames(); err != nil {
+			t.Fatalf("fillMissingNames: %v", err)
+		}
+	}
 }
 
 func TestFixDrivesAndCharges(t *testing.T) {

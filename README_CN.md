@@ -89,6 +89,8 @@
 			teslamate psql database (default "teslamate")
 	-dry-run
 			with -retranslate: only log what would change, write nothing
+	-fill-names
+			give addresses without name, road and house number (shown as just the district in Grafana) a name from their area
 	-host string
 			teslamate psql host (default "127.0.0.1")
 	-interval int
@@ -158,6 +160,7 @@
 	- LOG_FILE=/app/fix.log  # 同时把日志写入该文件 (默认只输出到 stdout)
 	- OSM_USER_AGENT=...     # 发给 openstreetmap 的 User-Agent (默认标识本工具, 这是 Nominatim 的要求)
 	- OSM_LANGUAGE=zh        # 地址语言 (默认使用 teslamate 中设置的语言)
+	- FILL_NAMES=true        # 给无名地点用所在区域命名 (见 FAQ), 默认关闭
 	```
 
 	调整后, 必须重启以生效.
@@ -202,6 +205,12 @@
 	不指定语言时使用 TeslaMate 中设置的语言. 之后新增的地址使用 `OSM_LANGUAGE` (或 TeslaMate 的设置), 所以要在那里设置相同的语言才能保持一致. 重复执行只会修改有差异的行, 中断后直接再执行一次即可.
 
 	如果 OSM 替换了某个地点 (旧 id 已不存在, 同一坐标查到另一个对象), 该地址会被跳过, 日志显示 `osm object changed (way/1 -> way/2)`. 加上 `-relink` 可把这类地址改为指向新对象: 所有字段按新对象重写, 地址 id 不变, 所以行程和充电记录的关联不受影响; 如果新对象已作为另一条地址存在则跳过. 同样建议先加 `-dry-run` 预览.
+
+- Q: 很多地点在 Grafana 里只显示区名 (例如 "某某区"), 能显示名称吗?
+
+	A: Grafana 按 "名称 (没有则用道路 + 门牌号), 城市" 显示地点. 无名道路和区域两者都没有, 只剩城市; TeslaMate 本身也不给它们存名称. 设置 `FILL_NAMES=true` (`-fill-names`) 后, 这类地址会用完整地址里最具体的一段作为名称, 例如显示 "某某村, 某某区" 而不是 "某某区". 只处理名称, 道路和门牌号都为空的地址, 所以 "道路 门牌号" 的显示不受影响. 后台模式下每轮都会执行, 不请求 OSM, 所以 TeslaMate 之后新增的地址也会被命名. 配合 `-retranslate` 时名称会按新语言重新计算.
+
+	无论是否开启该选项, `-retranslate` 都不会把已有名称改为空: OSM 没有该地点的名称时保留原名称.
 
 ## 免责声明
 

@@ -22,12 +22,13 @@ type lookupFake struct {
 	reverses int
 	langs    []string
 	gone     map[string]bool   // osmKey -> not returned by /lookup
+	noName   map[string]bool   // osmKey -> place without name, road or house number
 	coordTo  map[string]string // reverse: coordinate key -> osmKey answered
 	status   int
 }
 
 func newLookupFake() *lookupFake {
-	return &lookupFake{gone: map[string]bool{}, coordTo: map[string]string{}}
+	return &lookupFake{gone: map[string]bool{}, coordTo: map[string]string{}, noName: map[string]bool{}}
 }
 
 func placeJSON(osmType string, osmID int64, lang string) map[string]interface{} {
@@ -41,6 +42,22 @@ func placeJSON(osmType string, osmID int64, lang string) map[string]interface{} 
 		"display_name": fmt.Sprintf("%s Place %d, %s Road, %s City", lang, osmID, lang, lang),
 		"address": map[string]string{
 			"road": lang + " Road", "city": lang + " City", "country": lang + " Country", "postcode": "999999",
+		},
+	}
+}
+
+// place answers like placeJSON, or like Nominatim for an unnamed object:
+// no name, no road, display_name starting at the enclosing area.
+func (f *lookupFake) place(osmType string, osmID int64, lang string) map[string]interface{} {
+	if !f.noName[osmKey(osmType, osmID)] {
+		return placeJSON(osmType, osmID, lang)
+	}
+	return map[string]interface{}{
+		"place_id": osmID, "osm_type": osmType, "osm_id": osmID, "lat": "10.5200000", "lon": "20.3600000",
+		"name":         "",
+		"display_name": fmt.Sprintf("%s Hamlet %d, %s Town, %s City, %s Country", lang, osmID, lang, lang, lang),
+		"address": map[string]string{
+			"suburb": fmt.Sprintf("%s Hamlet %d", lang, osmID), "town": lang + " Town", "city": lang + " City", "country": lang + " Country",
 		},
 	}
 }
@@ -66,7 +83,7 @@ func (f *lookupFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if f.gone[osmKey(osmType, n)] {
 				continue
 			}
-			out = append(out, placeJSON(osmType, n, lang))
+			out = append(out, f.place(osmType, n, lang))
 		}
 		json.NewEncoder(w).Encode(out)
 	case "/reverse":
@@ -80,7 +97,7 @@ func (f *lookupFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		parts := strings.SplitN(target, "/", 2)
 		n, _ := strconv.ParseInt(parts[1], 10, 64)
-		json.NewEncoder(w).Encode(placeJSON(parts[0], n, lang))
+		json.NewEncoder(w).Encode(f.place(parts[0], n, lang))
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
