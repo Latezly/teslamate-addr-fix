@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -372,5 +374,75 @@ func TestRetranslateRelinkDryRun(t *testing.T) {
 	}
 	if o := getOsm(t, moved); o.OsmID != 2 {
 		t.Fatalf("dry run wrote the relink: %+v", o)
+	}
+}
+
+func TestFieldChanges(t *testing.T) {
+	a := &storedAddress{
+		DisplayName: "示例路, 示例镇, 示例区, 示例市, 000000, 示例国",
+		Name:        nullString("Example Road"),
+		Road:        nullString("Example Road"),
+		City:        nullString("示例区"),
+		County:      nullString("old county"),
+	}
+	f := addressFields{
+		DisplayName: a.DisplayName,
+		Name:        nullString("示例路"),
+		Road:        nullString("示例路"),
+		City:        nullString("示例区"),
+	}
+	got := fieldChanges(a, f)
+	want := []string{`name "Example Road" -> "示例路"`, `road "Example Road" -> "示例路"`, `county "old county" -> NULL`}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	if !a.differsFrom(f) {
+		t.Error("differsFrom must agree with fieldChanges")
+	}
+	f.Name, f.Road, f.County = a.Name, a.Road, a.County
+	if c := fieldChanges(a, f); len(c) != 0 || a.differsFrom(f) {
+		t.Errorf("identical fields reported as changes: %q", c)
+	}
+}
+
+// The log names the fields that change, so a row whose display_name is
+// already translated but whose name/road is not does not look like a no-op.
+func TestRetranslateLogsChangedFields(t *testing.T) {
+	setupRetranslate(t, "zh")
+	id := insertAddress(t, "way", 5, 31, 121)
+	// display_name already as OSM answers in zh, name/road still English
+	mustExec(t, `UPDATE addresses SET display_name = 'zh Place 5, zh Road, zh City', city = 'zh City', country = 'zh Country' WHERE id = ?`, id)
+
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+
+	if _, err := retranslateAddresses(true, false); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, fmt.Sprintf(`address id=%d would change: name "en Place 5" -> "zh Place 5", road "en Road" -> "zh Road"`, id)) {
+		t.Fatalf("log does not list the changed fields:\n%s", out)
+	}
+	if strings.Contains(out, "display_name") {
+		t.Errorf("unchanged display_name reported:\n%s", out)
+	}
+}
+
+func TestOSMTimeoutDefaults(t *testing.T) {
+	cases := []struct {
+		configured  int
+		retranslate bool
+		want        int
+	}{
+		{0, false, 5},   // daemon default
+		{0, true, 30},   // batched lookups need longer, like TeslaMate's 30s
+		{12, true, 12},  // explicit -timeout / OSM_TIMEOUT wins
+		{12, false, 12}, // in both modes
+	}
+	for _, c := range cases {
+		if got := osmTimeout(c.configured, c.retranslate); got != c.want {
+			t.Errorf("osmTimeout(%d, %v) = %d, want %d", c.configured, c.retranslate, got, c.want)
+		}
 	}
 }

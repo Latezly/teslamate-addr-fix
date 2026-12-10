@@ -51,9 +51,35 @@ func translatedColumns(f addressFields) map[string]interface{} {
 }
 
 func (a *storedAddress) differsFrom(f addressFields) bool {
-	return a.DisplayName != f.DisplayName || a.Name != f.Name || a.Road != f.Road ||
-		a.Neighbourhood != f.Neighbourhood || a.City != f.City || a.County != f.County ||
-		a.State != f.State || a.StateDistrict != f.StateDistrict || a.Country != f.Country
+	return len(fieldChanges(a, f)) > 0
+}
+
+// fieldChanges lists the translated columns whose value differs between the
+// stored address and f, as `column "old" -> "new"` (NULL for no value).
+func fieldChanges(a *storedAddress, f addressFields) []string {
+	var changes []string
+	add := func(column string, old, new sql.NullString) {
+		if old != new {
+			changes = append(changes, fmt.Sprintf("%s %s -> %s", column, showNull(old), showNull(new)))
+		}
+	}
+	add("display_name", nullString(a.DisplayName), nullString(f.DisplayName))
+	add("name", a.Name, f.Name)
+	add("road", a.Road, f.Road)
+	add("neighbourhood", a.Neighbourhood, f.Neighbourhood)
+	add("city", a.City, f.City)
+	add("county", a.County, f.County)
+	add("state", a.State, f.State)
+	add("state_district", a.StateDistrict, f.StateDistrict)
+	add("country", a.Country, f.Country)
+	return changes
+}
+
+func showNull(v sql.NullString) string {
+	if !v.Valid {
+		return "NULL"
+	}
+	return strconv.Quote(v.String)
 }
 
 func osmKey(osmType string, osmID int64) string {
@@ -206,7 +232,7 @@ func retranslateAddresses(dryRun, relink bool) (retranslateStats, error) {
 				continue
 			}
 			if dryRun {
-				log.Printf("address id=%d would change: %q -> %q", a.ID, a.DisplayName, f.DisplayName)
+				log.Printf("address id=%d would change: %s", a.ID, strings.Join(fieldChanges(a, f), ", "))
 				st.Updated++
 				continue
 			}
@@ -215,7 +241,7 @@ func retranslateAddresses(dryRun, relink bool) (retranslateStats, error) {
 			if err := psql.Table("addresses").Where("id = ?", a.ID).Updates(cols).Error; err != nil {
 				return st, fmt.Errorf("update address id=%d: %w", a.ID, err)
 			}
-			log.Printf("address id=%d translated: %q -> %q", a.ID, a.DisplayName, f.DisplayName)
+			log.Printf("address id=%d translated: %s", a.ID, strings.Join(fieldChanges(a, f), ", "))
 			st.Updated++
 		}
 	}
@@ -247,7 +273,7 @@ func relinkAddress(a *storedAddress, place *OsmRevAddress, dryRun bool) (bool, e
 
 	f := fieldsFromOsm(place)
 	if dryRun {
-		log.Printf("address id=%d would be relinked %s -> %s: %q -> %q", a.ID, from, to, a.DisplayName, f.DisplayName)
+		log.Printf("address id=%d would be relinked %s -> %s: %s", a.ID, from, to, strings.Join(fieldChanges(a, f), ", "))
 		return true, nil
 	}
 
@@ -277,6 +303,6 @@ func relinkAddress(a *storedAddress, place *OsmRevAddress, dryRun bool) (bool, e
 		log.Printf("address id=%d changed meanwhile, not relinked", a.ID)
 		return false, nil
 	}
-	log.Printf("address id=%d relinked %s -> %s: %q -> %q", a.ID, from, to, a.DisplayName, f.DisplayName)
+	log.Printf("address id=%d relinked %s -> %s: %s", a.ID, from, to, strings.Join(fieldChanges(a, f), ", "))
 	return true, nil
 }

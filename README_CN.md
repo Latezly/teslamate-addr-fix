@@ -108,7 +108,7 @@
 	-retranslate
 			one-off: look up all existing addresses again in the -lang language, rewrite their text, then exit
 	-timeout int
-			timeout of openstreetmap request (default 5)
+			timeout (seconds) of openstreetmap requests (default 5, or 30 with -retranslate)
 	-user string
 			teslamate psql user (default "teslamate")
 	-useragent string
@@ -152,7 +152,7 @@
 	A: 如有必要, 下列额外参数可以调整 (如果运行正常不要设置):
 
 	```
-	- OSM_TIMEOUT=5          # openstreetmap 请求超时时间 (默认 5 秒)
+	- OSM_TIMEOUT=5          # openstreetmap 请求超时时间 (默认 5 秒, -retranslate 时 30 秒)
 	- DATABASE_PORT=5432     # teslamate postgres 端口 (默认 5432)
 	- INTERVAL=5             # 后台模式的检查间隔 (默认 5 分钟)
 	- LOG_FILE=/app/fix.log  # 同时把日志写入该文件 (默认只输出到 stdout)

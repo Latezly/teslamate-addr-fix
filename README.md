@@ -107,7 +107,7 @@ After fixed:
 	-retranslate
 			one-off: look up all existing addresses again in the -lang language, rewrite their text, then exit
 	-timeout int
-			timeout of openstreetmap request (default 5)
+			timeout (seconds) of openstreetmap requests (default 5, or 30 with -retranslate)
 	-user string
 			teslamate psql user (default "teslamate")
 	-useragent string
@@ -151,7 +151,7 @@ Of course you can use docker separately to run this tool, but since the tool has
 	A: Extra parameters below can be set if necessary (DO NOT set if run properly):
 
 	```
-	- OSM_TIMEOUT=5          # timeout of openstreetmap request (default 5 seconds)
+	- OSM_TIMEOUT=5          # timeout of openstreetmap requests (default 5 seconds, 30 with -retranslate)
 	- DATABASE_PORT=5432     # port of teslamate postgres (default 5432)
 	- INTERVAL=5             # interval for running in daemon mode (default 5 minutes)
 	- LOG_FILE=/app/fix.log  # also write logs to this file (default: stdout only)

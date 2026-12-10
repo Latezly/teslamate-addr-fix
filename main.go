@@ -37,7 +37,7 @@ const UA = "teslamate-addr-fix (+https://github.com/WayneJz/teslamate-addr-fix)"
 
 func init() {
 	flag.StringVar(&proxy, "proxy", "", "http proxy (default use system proxy)")
-	flag.IntVar(&timeout, "timeout", 5, "timeout of openstreetmap request")
+	flag.IntVar(&timeout, "timeout", 0, "timeout (seconds) of openstreetmap requests (default 5, or 30 with -retranslate)")
 	flag.StringVar(&lang, "lang", "", "address language sent to openstreetmap, e.g. en, zh, de (default: teslamate's language setting)")
 	flag.StringVar(&ua, "useragent", UA, "User-Agent sent to openstreetmap (should identify the application)")
 
@@ -93,7 +93,7 @@ func main() {
 	if err := initPSql(host, port, user, password, db); err != nil {
 		log.Fatalf("connect to teslamate database failed: %v", err)
 	}
-	if err := initProxyCli(proxy, timeout); err != nil {
+	if err := initProxyCli(proxy, osmTimeout(timeout, retranslate)); err != nil {
 		log.Fatalf("invalid proxy %q: %v", proxy, err)
 	}
 	if lang == "" {
@@ -136,6 +136,21 @@ func setupLog() {
 		return
 	}
 	log.SetOutput(io.MultiWriter(os.Stdout, f))
+}
+
+// osmTimeout returns the OSM request timeout in seconds: the configured one
+// if set, otherwise 5 for single reverse lookups and 30 for -retranslate,
+// whose batched /lookup requests of 50 places take longer (TeslaMate itself
+// waits 30 seconds).
+func osmTimeout(configured int, retranslate bool) int {
+	switch {
+	case configured > 0:
+		return configured
+	case retranslate:
+		return 30
+	default:
+		return 5
+	}
 }
 
 func runRound() {
