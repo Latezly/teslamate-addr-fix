@@ -13,6 +13,7 @@ import (
 	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+	"gorm.io/gorm"
 )
 
 // Minimal subset of the TeslaMate schema touched by this tool.
@@ -114,6 +115,7 @@ type geoFake struct {
 	calls        map[string]int
 	unresolvable map[string]bool
 	broken       map[string]bool // answered with HTTP 500
+	onCall       func(k string)  // called before answering, outside the lock
 }
 
 func key(lat, lon float64) string { return fmt.Sprintf("%.6f,%.6f", lat, lon) }
@@ -122,6 +124,9 @@ func (g *geoFake) handle(w http.ResponseWriter, r *http.Request) {
 	lat, _ := strconv.ParseFloat(r.URL.Query().Get("lat"), 64)
 	lon, _ := strconv.ParseFloat(r.URL.Query().Get("lon"), 64)
 	k := key(lat, lon)
+	if g.onCall != nil {
+		g.onCall(k)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.calls[k]++
@@ -371,5 +376,121 @@ func TestUnresolvableCoordinateIsNotSaved(t *testing.T) {
 		if got.EndAddressID == nil {
 			t.Errorf("drive %d: end address should be fixed", id)
 		}
+	}
+}
+
+// Drives and charges that are still in progress (end_date IS NULL) belong to
+// TeslaMate and must not be touched.
+func TestInProgressRecordsAreSkipped(t *testing.T) {
+	g := setupDB(t)
+	var drive, charge int64
+	err := psql.Raw(`INSERT INTO drives (start_position_id) VALUES (?) RETURNING id`,
+		insertPosition(t, 39.9042, 116.4074)).Scan(&drive).Error
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = psql.Raw(`INSERT INTO charging_processes (position_id) VALUES (?) RETURNING id`,
+		insertPosition(t, 31.2304, 121.4737)).Scan(&charge).Error
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runFix(t)
+
+	if n := g.totalCalls(); n != 0 {
+		t.Errorf("in-progress records caused %d OSM requests", n)
+	}
+	if got := getDrive(t, drive); got.StartAddressID != nil {
+		t.Errorf("in-progress drive was modified: %+v", got)
+	}
+	if getChargeAddr(t, charge) != nil {
+		t.Error("in-progress charge was modified")
+	}
+}
+
+// While a round is waiting on OSM, rows already fixed must be committed and
+// must not stay locked, otherwise TeslaMate's own writes would block.
+func TestFixedRowsAreNotHeldLocked(t *testing.T) {
+	g := setupDB(t)
+	first := insertDrive(t, insertPosition(t, 39.9042, 116.4074), insertPosition(t, 31.2304, 121.4737))
+	insertDrive(t, insertPosition(t, 22.5431, 114.0579), insertPosition(t, 23.1291, 113.2644))
+
+	slow := key(22.5431, 114.0579)
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	g.onCall = func(k string) {
+		if k == slow {
+			close(reached)
+			<-release
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runFix(t)
+	}()
+	defer func() { <-done }()
+	defer close(release)
+
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("round never reached the second drive")
+	}
+
+	// The first drive is fixed; another connection must see it and be able
+	// to write to it right away.
+	if got := getDrive(t, first); got.StartAddressID == nil || got.EndAddressID == nil {
+		t.Errorf("fix of the first drive is not visible to other connections yet: %+v", got)
+	}
+	err := psql.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`SET LOCAL lock_timeout = '500ms'`).Error; err != nil {
+			return err
+		}
+		return tx.Exec(`UPDATE drives SET end_date = now() WHERE id = ?`, first).Error
+	})
+	if err != nil {
+		t.Errorf("writing the already fixed drive blocked: %v", err)
+	}
+}
+
+// TeslaMate may insert the same OSM object while we are waiting on OSM; the
+// unique (osm_id, osm_type) conflict must resolve to TeslaMate's row.
+func TestConcurrentAddressInsertIsReused(t *testing.T) {
+	g := setupDB(t)
+	d := insertDrive(t, insertPosition(t, 39.9042, 116.4074), insertPosition(t, 39.9042, 116.4074))
+	g.onCall = func(string) {
+		// The fake hands out osm_id 1000 to the first coordinate.
+		mustExec(t, `INSERT INTO addresses (id, display_name, inserted_at, updated_at, osm_id, osm_type)
+			VALUES (700, 'inserted by teslamate', now(), now(), 1000, 'way') ON CONFLICT DO NOTHING`)
+	}
+
+	runFix(t)
+
+	got := getDrive(t, d)
+	if got.StartAddressID == nil || *got.StartAddressID != 700 || got.EndAddressID == nil || *got.EndAddressID != 700 {
+		t.Fatalf("want both ends linked to TeslaMate's address 700, got %+v", got)
+	}
+	if n := countAddresses(t); n != 1 {
+		t.Fatalf("want 1 address, got %d", n)
+	}
+}
+
+// If TeslaMate fills a field while we are resolving it, its value wins.
+func TestDoesNotOverwriteConcurrentFix(t *testing.T) {
+	g := setupDB(t)
+	d := insertDrive(t, insertPosition(t, 39.9042, 116.4074), insertPosition(t, 31.2304, 121.4737))
+	mustExec(t, `INSERT INTO addresses (id, display_name, inserted_at, updated_at, osm_id, osm_type)
+		VALUES (800, 'set by teslamate', now(), now(), 1, 'node')`)
+	g.onCall = func(k string) {
+		if k == key(39.9042, 116.4074) {
+			mustExec(t, `UPDATE drives SET start_address_id = 800 WHERE id = ?`, d)
+		}
+	}
+
+	runFix(t)
+
+	if got := getDrive(t, d); got.StartAddressID == nil || *got.StartAddressID != 800 {
+		t.Fatalf("start address overwritten: %+v", got)
 	}
 }

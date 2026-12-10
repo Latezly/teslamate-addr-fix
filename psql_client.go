@@ -10,6 +10,7 @@ import (
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var psql *gorm.DB
@@ -89,7 +90,7 @@ var failedCoords = map[string]time.Time{}
 // resolver turns positions into address ids during one repair round, looking
 // up each distinct coordinate at most once.
 type resolver struct {
-	tx    *gorm.DB
+	db    *gorm.DB
 	cache map[string]int64 // coordKey -> address id, 0 if unresolved this round
 }
 
@@ -101,7 +102,7 @@ func (r *resolver) addressFor(positionID int64) int64 {
 		return 0
 	}
 	pos := &Position{}
-	if err := r.tx.Table("positions").Where("id = ?", positionID).First(pos).Error; err != nil {
+	if err := r.db.Table("positions").Where("id = ?", positionID).First(pos).Error; err != nil {
 		log.Printf("position not found, id=%v, err=%v", positionID, err)
 		return 0
 	}
@@ -138,17 +139,31 @@ func (r *resolver) lookupAndSave(pos *Position) (int64, error) {
 	}
 
 	existing := &Address{}
-	err = r.tx.Table("addresses").Where("osm_id = ? AND osm_type = ?", osmAddr.OsmID, osmAddr.OsmType).Limit(1).Find(existing).Error
-	if err != nil {
+	find := func() error {
+		return r.db.Table("addresses").Where("osm_id = ? AND osm_type = ?", osmAddr.OsmID, osmAddr.OsmType).Limit(1).Find(existing).Error
+	}
+	if err := find(); err != nil {
 		return 0, err
 	}
 	if existing.ID > 0 {
 		return existing.ID, nil
 	}
 
+	// TeslaMate may insert the same OSM object concurrently; on a unique
+	// conflict keep its row and use that one.
 	newAddr := newAddress(osmAddr, pos)
-	if err := r.tx.Table("addresses").Create(newAddr).Error; err != nil {
-		return 0, err
+	res := r.db.Table("addresses").Clauses(clause.OnConflict{DoNothing: true}).Create(newAddr)
+	if res.Error != nil {
+		return 0, res.Error
+	}
+	if res.RowsAffected == 0 {
+		if err := find(); err != nil {
+			return 0, err
+		}
+		if existing.ID == 0 {
+			return 0, fmt.Errorf("address insert conflicted but no row found, osm=%v/%v", osmAddr.OsmType, osmAddr.OsmID)
+		}
+		return existing.ID, nil
 	}
 	log.Printf("save address success, id=%v, osm=%v/%v, name=%v", newAddr.ID, newAddr.OsmType, newAddr.OsmID, newAddr.DisplayName)
 	return newAddr.ID, nil
@@ -198,47 +213,62 @@ func getOrNull(m map[string]interface{}, key string) sql.NullString {
 	}
 }
 
-// fixBrokenAddresses fills in missing start/end addresses of drives and
-// missing addresses of charging processes. Only the missing fields are looked
-// up, and every distinct coordinate is sent to OSM at most once per round.
+// setIfNull sets column to addressID on one row, unless TeslaMate has filled
+// it in the meantime. It is a single autocommitted statement, so no row
+// stays locked while OSM is being queried.
+func setIfNull(table, column string, rowID, addressID int64) {
+	res := psql.Table(table).Where("id = ? AND "+column+" IS NULL", rowID).Update(column, addressID)
+	if res.Error != nil {
+		log.Printf("update %v.%v failed, id=%v, err=%v", table, column, rowID, res.Error)
+		return
+	}
+	if res.RowsAffected > 0 {
+		log.Printf("fix address success, %v id=%v, %v=%v", table, rowID, column, addressID)
+	}
+}
+
+// fixBrokenAddresses fills in missing start/end addresses of finished drives
+// and missing addresses of finished charging processes. Only the missing
+// fields are looked up, and every distinct coordinate is sent to OSM at most
+// once per round. Records still in progress (end_date IS NULL) are left to
+// TeslaMate.
+//
+// No transaction spans the round: OSM requests can take minutes in total,
+// and each fix is committed on its own so TeslaMate is never blocked.
 func fixBrokenAddresses() error {
-	return psql.Transaction(func(tx *gorm.DB) error {
-		r := &resolver{tx: tx, cache: map[string]int64{}}
+	r := &resolver{db: psql, cache: map[string]int64{}}
 
-		var drives []*Drive
-		err := tx.Table("drives").Where("start_address_id IS NULL").Or("end_address_id IS NULL").Find(&drives).Error
-		if err != nil {
-			return err
-		}
-		for _, d := range drives {
-			if d.StartAddressID == 0 {
-				if id := r.addressFor(d.StartPositionID); id > 0 {
-					if err := tx.Table("drives").Where("id = ?", d.ID).Update("start_address_id", id).Error; err == nil {
-						log.Printf("fix address success, drive id=%v, start address id=%v", d.ID, id)
-					}
-				}
-			}
-			if d.EndAddressID == 0 {
-				if id := r.addressFor(d.EndPositionID); id > 0 {
-					if err := tx.Table("drives").Where("id = ?", d.ID).Update("end_address_id", id).Error; err == nil {
-						log.Printf("fix address success, drive id=%v, end address id=%v", d.ID, id)
-					}
-				}
+	var drives []*Drive
+	err := psql.Table("drives").
+		Where("(start_address_id IS NULL OR end_address_id IS NULL) AND end_date IS NOT NULL").
+		Order("id").Find(&drives).Error
+	if err != nil {
+		return err
+	}
+	for _, d := range drives {
+		if d.StartAddressID == 0 {
+			if id := r.addressFor(d.StartPositionID); id > 0 {
+				setIfNull("drives", "start_address_id", d.ID, id)
 			}
 		}
+		if d.EndAddressID == 0 {
+			if id := r.addressFor(d.EndPositionID); id > 0 {
+				setIfNull("drives", "end_address_id", d.ID, id)
+			}
+		}
+	}
 
-		var charges []*ChargingProcess
-		err = tx.Table("charging_processes").Where("address_id IS NULL").Find(&charges).Error
-		if err != nil {
-			return err
+	var charges []*ChargingProcess
+	err = psql.Table("charging_processes").
+		Where("address_id IS NULL AND end_date IS NOT NULL").
+		Order("id").Find(&charges).Error
+	if err != nil {
+		return err
+	}
+	for _, c := range charges {
+		if id := r.addressFor(c.PositionID); id > 0 {
+			setIfNull("charging_processes", "address_id", c.ID, id)
 		}
-		for _, c := range charges {
-			if id := r.addressFor(c.PositionID); id > 0 {
-				if err := tx.Table("charging_processes").Where("id = ?", c.ID).Update("address_id", id).Error; err == nil {
-					log.Printf("fix address success, charge id=%v, address id=%v", c.ID, id)
-				}
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
