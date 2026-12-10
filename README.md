@@ -90,6 +90,8 @@ After fixed:
 			teslamate psql host (default "127.0.0.1")
 	-interval int
 			interval (minutes) for running in daemon mode
+	-lang string
+			address language sent to openstreetmap, e.g. en, zh, de (default: teslamate's language setting)
 	-logfile string
 			also append logs to this file (empty: stdout only) (default "teslamate-addr-fix.log")
 	-password string
@@ -148,6 +150,7 @@ Of course you can use docker separately to run this tool, but since the tool has
 	- INTERVAL=5             # interval for running in daemon mode (default 5 minutes)
 	- LOG_FILE=/app/fix.log  # also write logs to this file (default: stdout only)
 	- OSM_USER_AGENT=...     # User-Agent sent to openstreetmap (default identifies this tool, as Nominatim requires)
+	- OSM_LANGUAGE=en        # address language (default: the language set in teslamate)
 	```
 
 	After adjust, a restart is required to take effect.

@@ -21,6 +21,7 @@ var (
 	password string
 	interval int
 	logFile  string
+	lang     string
 )
 
 const defaultLogFile = "teslamate-addr-fix.log"
@@ -33,6 +34,7 @@ const UA = "teslamate-addr-fix (+https://github.com/WayneJz/teslamate-addr-fix)"
 func init() {
 	flag.StringVar(&proxy, "proxy", "", "http proxy (default use system proxy)")
 	flag.IntVar(&timeout, "timeout", 5, "timeout of openstreetmap request")
+	flag.StringVar(&lang, "lang", "", "address language sent to openstreetmap, e.g. en, zh, de (default: teslamate's language setting)")
 	flag.StringVar(&ua, "useragent", UA, "User-Agent sent to openstreetmap (should identify the application)")
 
 	flag.StringVar(&host, "host", "127.0.0.1", "teslamate psql host")
@@ -50,6 +52,7 @@ func loadEnvInDocker() {
 	}
 	getEnvStr("PROXY", &proxy)
 	getEnvStr("OSM_USER_AGENT", &ua)
+	getEnvStr("OSM_LANGUAGE", &lang)
 	getEnvInt("OSM_TIMEOUT", &timeout)
 	getEnvStr("DATABASE_HOST", &host)
 	getEnvStr("DATABASE_PORT", &port)
@@ -86,7 +89,11 @@ func main() {
 	if err := initProxyCli(proxy, timeout); err != nil {
 		log.Fatalf("invalid proxy %q: %v", proxy, err)
 	}
-	log.Printf("started, db=%v@%v:%v/%v, interval=%v min", user, host, port, db, interval)
+	if lang == "" {
+		lang = teslamateLanguage()
+	}
+	osmLanguage = lang
+	log.Printf("started, db=%v@%v:%v/%v, interval=%v min, language=%q", user, host, port, db, interval, lang)
 
 	runRound()
 

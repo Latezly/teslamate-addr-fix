@@ -14,6 +14,10 @@ import (
 // osmReverseURL is a variable so tests can point it at a local server.
 var osmReverseURL = "https://nominatim.openstreetmap.org/reverse?lat=%.6f&lon=%.6f&format=json"
 
+// osmLanguage is sent as accept-language so addresses come back in the same
+// language TeslaMate itself would use. Empty means OSM's default (local names).
+var osmLanguage string
+
 var cli *http.Client
 
 func initProxyCli(proxy string, timeoutSec int) error {
@@ -78,6 +82,9 @@ func getAddressByProxy(latitude, longitude float64) (*OsmRevAddress, error) {
 	waitRateLimit()
 
 	reqURL := fmt.Sprintf(osmReverseURL, latitude, longitude)
+	if osmLanguage != "" {
+		reqURL += "&accept-language=" + url.QueryEscape(osmLanguage)
+	}
 
 	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
 	if err != nil {

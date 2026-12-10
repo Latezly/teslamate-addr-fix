@@ -91,6 +91,8 @@
 			teslamate psql host (default "127.0.0.1")
 	-interval int
 			interval (minutes) for running in daemon mode
+	-lang string
+			address language sent to openstreetmap, e.g. en, zh, de (default: teslamate's language setting)
 	-logfile string
 			also append logs to this file (empty: stdout only) (default "teslamate-addr-fix.log")
 	-password string
@@ -149,6 +151,7 @@
 	- INTERVAL=5             # 后台模式的检查间隔 (默认 5 分钟)
 	- LOG_FILE=/app/fix.log  # 同时把日志写入该文件 (默认只输出到 stdout)
 	- OSM_USER_AGENT=...     # 发给 openstreetmap 的 User-Agent (默认标识本工具, 这是 Nominatim 的要求)
+	- OSM_LANGUAGE=zh        # 地址语言 (默认使用 teslamate 中设置的语言)
 	```
 
 	调整后, 必须重启以生效.

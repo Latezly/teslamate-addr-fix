@@ -26,6 +26,18 @@ func initPSql(host, port, user, password, db string) error {
 	return nil
 }
 
+// teslamateLanguage returns the language configured in TeslaMate's settings,
+// which TeslaMate passes to OSM when it geocodes addresses itself. It returns
+// "" if the setting cannot be read (e.g. an old TeslaMate without it).
+func teslamateLanguage() string {
+	var lang sql.NullString
+	if err := psql.Raw("SELECT language FROM settings ORDER BY id LIMIT 1").Scan(&lang).Error; err != nil {
+		log.Printf("cannot read teslamate language setting, using osm default: %v", err)
+		return ""
+	}
+	return lang.String
+}
+
 type Drive struct {
 	ID              int64 `gorm:"column:id"`
 	StartPositionID int64 `gorm:"column:start_position_id"`

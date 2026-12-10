@@ -86,3 +86,24 @@ func TestDefaultUserAgentIdentifiesApp(t *testing.T) {
 		t.Fatalf("User-Agent %q does not identify the application", got)
 	}
 }
+
+func TestAcceptLanguage(t *testing.T) {
+	var got []string
+	startFakeNominatim(t, &fakeNominatim{handler: func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.URL.Query().Get("accept-language"))
+		fmt.Fprint(w, `{"place_id":1,"osm_type":"node","osm_id":1,"display_name":"A","address":{}}`)
+	}})
+	oldInterval, oldLang := minQueryInterval, osmLanguage
+	minQueryInterval = 0
+	t.Cleanup(func() { minQueryInterval, osmLanguage = oldInterval, oldLang })
+
+	for _, lang := range []string{"", "zh", "de"} {
+		osmLanguage = lang
+		if _, err := getAddressByProxy(1, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fmt.Sprint(got) != fmt.Sprint([]string{"", "zh", "de"}) {
+		t.Fatalf("accept-language sent: %q", got)
+	}
+}

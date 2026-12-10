@@ -559,3 +559,17 @@ func TestRateLimitedStopsRound(t *testing.T) {
 		}
 	}
 }
+
+func TestTeslamateLanguage(t *testing.T) {
+	setupDB(t)
+	// Older TeslaMate versions or a broken schema: fall back to "".
+	if got := teslamateLanguage(); got != "" {
+		t.Fatalf("without settings table want \"\", got %q", got)
+	}
+	mustExec(t, `CREATE TABLE settings (id serial PRIMARY KEY, language text NOT NULL DEFAULT 'en')`)
+	t.Cleanup(func() { mustExec(t, `DROP TABLE settings`) })
+	mustExec(t, `INSERT INTO settings (language) VALUES ('de')`)
+	if got := teslamateLanguage(); got != "de" {
+		t.Fatalf("want de, got %q", got)
+	}
+}
