@@ -7,12 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 )
 
-// osmReverseURL is a variable so tests can point it at a local server.
-var osmReverseURL = "https://nominatim.openstreetmap.org/reverse?lat=%.6f&lon=%.6f&format=json"
+// osmBaseURL is a variable so tests can point it at a local server.
+var osmBaseURL = "https://nominatim.openstreetmap.org"
 
 // osmLanguage is sent as accept-language so addresses come back in the same
 // language TeslaMate itself would use. Empty means OSM's default (local names).
@@ -40,17 +41,32 @@ func initProxyCli(proxy string, timeoutSec int) error {
 	return nil
 }
 
+// OsmRevAddress is one place as returned by Nominatim's jsonv2 format, the
+// same format TeslaMate requests.
 type OsmRevAddress struct {
-	PlaceID     int                    `json:"place_id"`
-	Licence     string                 `json:"licence"`
+	PlaceID     int64                  `json:"place_id"`
 	OsmType     string                 `json:"osm_type"`
-	OsmID       int                    `json:"osm_id"`
+	OsmID       int64                  `json:"osm_id"`
 	Lat         string                 `json:"lat"`
 	Lon         string                 `json:"lon"`
+	Name        string                 `json:"name"`
 	DisplayName string                 `json:"display_name"`
 	Address     map[string]interface{} `json:"address"`
-	Boundingbox []string               `json:"boundingbox"`
+	NameDetails map[string]interface{} `json:"namedetails"`
 	Error       string                 `json:"error"`
+
+	// Raw is the complete JSON object, stored in addresses.raw like
+	// TeslaMate does.
+	Raw json.RawMessage `json:"-"`
+}
+
+func parseOsmPlace(b []byte) (*OsmRevAddress, error) {
+	a := &OsmRevAddress{}
+	if err := json.Unmarshal(b, a); err != nil {
+		return nil, err
+	}
+	a.Raw = append(json.RawMessage(nil), b...)
+	return a, nil
 }
 
 // errOSMRefused means OSM throttled (429) or blocked (403) us. The current
@@ -77,21 +93,32 @@ func waitRateLimit() {
 	lastQuery = time.Now()
 }
 
-func getAddressByProxy(latitude, longitude float64) (*OsmRevAddress, error) {
+// osmDetailParams are the parameters TeslaMate sends with every lookup, so
+// the results carry the same fields as the addresses TeslaMate stores.
+func osmDetailParams() url.Values {
+	q := url.Values{}
+	q.Set("format", "jsonv2")
+	q.Set("addressdetails", "1")
+	q.Set("extratags", "1")
+	q.Set("namedetails", "1")
+	q.Set("zoom", "19")
+	if osmLanguage != "" {
+		q.Set("accept-language", osmLanguage)
+	}
+	return q
+}
 
+// osmGet performs one rate-limited GET against Nominatim and returns the body.
+func osmGet(path string, q url.Values) ([]byte, error) {
 	waitRateLimit()
 
-	reqURL := fmt.Sprintf(osmReverseURL, latitude, longitude)
-	if osmLanguage != "" {
-		reqURL += "&accept-language=" + url.QueryEscape(osmLanguage)
-	}
-
+	reqURL := osmBaseURL + path + "?" + q.Encode()
 	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", ua)
-	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept", "application/json")
 
 	rsp, err := cli.Do(req)
 	if err != nil {
@@ -105,13 +132,20 @@ func getAddressByProxy(latitude, longitude float64) (*OsmRevAddress, error) {
 	if rsp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("osm returns error status, status=%d, url=%s", rsp.StatusCode, reqURL)
 	}
-	b, err := io.ReadAll(rsp.Body)
+	return io.ReadAll(rsp.Body)
+}
+
+// getAddressByProxy reverse-geocodes a coordinate.
+func getAddressByProxy(latitude, longitude float64) (*OsmRevAddress, error) {
+	q := osmDetailParams()
+	q.Set("lat", strconv.FormatFloat(latitude, 'f', 6, 64))
+	q.Set("lon", strconv.FormatFloat(longitude, 'f', 6, 64))
+
+	b, err := osmGet("/reverse", q)
 	if err != nil {
 		return nil, err
 	}
-
-	address := &OsmRevAddress{}
-	err = json.Unmarshal(b, address)
+	address, err := parseOsmPlace(b)
 	if err != nil {
 		return nil, err
 	}

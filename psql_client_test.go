@@ -151,9 +151,9 @@ func (g *geoFake) handle(w http.ResponseWriter, r *http.Request) {
 		id = len(g.ids) + 1000
 		g.ids[k] = id
 	}
-	fmt.Fprintf(w, `{"place_id":%d,"osm_type":"way","osm_id":%d,"lat":"%f","lon":"%f",`+
+	fmt.Fprintf(w, `{"place_id":%d,"osm_type":"way","osm_id":%d,"lat":"%f","lon":"%f","name":"Place %d",`+
 		`"display_name":"Place %d, Some Road, Some City","address":{"road":"Some Road","city":"Some City","country":"Testland"}}`,
-		id, id, lat, lon, id)
+		id, id, lat, lon, id, id)
 }
 
 func (g *geoFake) totalCalls() int {
@@ -277,7 +277,7 @@ func TestFixDrivesAndCharges(t *testing.T) {
 		t.Fatalf("want 3 addresses, got %d", n)
 	}
 	var city, name string
-	if err := psql.Raw(`SELECT raw->>'city', name FROM addresses ORDER BY id LIMIT 1`).Row().Scan(&city, &name); err != nil {
+	if err := psql.Raw(`SELECT raw->'address'->>'city', name FROM addresses ORDER BY id LIMIT 1`).Row().Scan(&city, &name); err != nil {
 		t.Fatal(err)
 	}
 	if city != "Some City" || name != "Place 1000" {

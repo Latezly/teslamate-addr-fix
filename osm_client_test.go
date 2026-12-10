@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -37,9 +38,9 @@ func startFakeNominatim(t *testing.T, f *fakeNominatim) {
 	t.Helper()
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
-	old := osmReverseURL
-	osmReverseURL = srv.URL + "/reverse?lat=%.6f&lon=%.6f&format=json"
-	t.Cleanup(func() { osmReverseURL = old })
+	old := osmBaseURL
+	osmBaseURL = srv.URL
+	t.Cleanup(func() { osmBaseURL = old })
 	if err := initProxyCli("", 5); err != nil {
 		t.Fatal(err)
 	}
@@ -105,5 +106,79 @@ func TestAcceptLanguage(t *testing.T) {
 	}
 	if fmt.Sprint(got) != fmt.Sprint([]string{"", "zh", "de"}) {
 		t.Fatalf("accept-language sent: %q", got)
+	}
+}
+
+// A jsonv2 answer shaped like the ones TeslaMate stores in addresses.raw,
+// mapped the way TeslaMate maps it.
+func TestFieldsFromOsmMatchesTeslaMate(t *testing.T) {
+	body := `{"place_id":1001,"osm_type":"way","osm_id":2002,"lat":"10.1234567","lon":"20.7654321",
+		"category":"highway","type":"secondary","name":"Example Road",
+		"display_name":"Example Road, Sample Town, Demo District, Shanghai, 000000, China",
+		"address":{"road":"Example Road","town":"Sample Town","city":"Demo District","state":"Test Province","postcode":"000000","country":"Testland","country_code":"cn"},
+		"namedetails":{"name":"示例路","name:en":"Example Road"},"extratags":{"oneway":"yes"}}`
+	o, err := parseOsmPlace([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := fieldsFromOsm(o)
+	want := map[string]string{
+		"name": "Example Road", "road": "Example Road", "city": "Demo District", "state": "Test Province",
+		"postcode": "000000", "country": "Testland", "neighbourhood": "", "house_number": "", "county": "",
+	}
+	got := map[string]string{
+		"name": f.Name.String, "road": f.Road.String, "city": f.City.String, "state": f.State.String,
+		"postcode": f.Postcode.String, "country": f.Country.String, "neighbourhood": f.Neighbourhood.String,
+		"house_number": f.HouseNumber.String, "county": f.County.String,
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	if string(o.Raw) != body {
+		t.Error("raw does not hold the complete response")
+	}
+
+	// Fallback labels: town for city, suburb for neighbourhood, house_number,
+	// name from namedetails, a missing name stays NULL.
+	o, _ = parseOsmPlace([]byte(`{"osm_type":"node","osm_id":1,"display_name":"x",
+		"address":{"house_number":"12","footway":"Lane 5","suburb":"示例社区","town":"示例镇","province":"Test Province"},
+		"namedetails":{"alt_name":"Alt"}}`))
+	f = fieldsFromOsm(o)
+	if f.HouseNumber.String != "12" || f.Road.String != "Lane 5" || f.Neighbourhood.String != "示例社区" ||
+		f.City.String != "示例镇" || f.State.String != "Test Province" || f.Name.String != "Alt" {
+		t.Errorf("fallback labels mapped wrongly: %+v", f)
+	}
+	o, _ = parseOsmPlace([]byte(`{"osm_type":"node","osm_id":1,"display_name":"x","address":{}}`))
+	if f := fieldsFromOsm(o); f.Name.Valid {
+		t.Errorf("missing name must be NULL, got %q", f.Name.String)
+	}
+}
+
+// Requests carry the same parameters TeslaMate sends.
+func TestReverseRequestParams(t *testing.T) {
+	var q url.Values
+	var path string
+	startFakeNominatim(t, &fakeNominatim{handler: func(w http.ResponseWriter, r *http.Request) {
+		q, path = r.URL.Query(), r.URL.Path
+		fmt.Fprint(w, `{"place_id":1,"osm_type":"node","osm_id":1,"display_name":"A","address":{}}`)
+	}})
+	old := minQueryInterval
+	minQueryInterval = 0
+	t.Cleanup(func() { minQueryInterval = old })
+
+	if _, err := getAddressByProxy(-33.8688, 151.2093); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"format": "jsonv2", "addressdetails": "1", "extratags": "1", "namedetails": "1",
+		"zoom": "19", "lat": "-33.868800", "lon": "151.209300"}
+	if path != "/reverse" {
+		t.Errorf("path = %q", path)
+	}
+	for k, v := range want {
+		if q.Get(k) != v {
+			t.Errorf("%s = %q, want %q", k, q.Get(k), v)
+		}
 	}
 }

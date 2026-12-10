@@ -70,7 +70,7 @@ type Address struct {
 	DisplayName   string         `gorm:"column:display_name"`
 	Latitude      float64        `gorm:"column:latitude"`
 	Longitude     float64        `gorm:"column:longitude"`
-	Name          string         `gorm:"column:name"`
+	Name          sql.NullString `gorm:"column:name"`
 	HouseNumber   sql.NullString `gorm:"column:house_number"`
 	Road          sql.NullString `gorm:"column:road"`
 	Neighbourhood sql.NullString `gorm:"column:neighbourhood"`
@@ -199,48 +199,95 @@ func (r *resolver) saveAddress(osmAddr *OsmRevAddress, pos *Position) (int64, er
 	return newAddr.ID, nil
 }
 
-func newAddress(osmAddr *OsmRevAddress, pos *Position) *Address {
-	var name string
-	if dnames := strings.Split(osmAddr.DisplayName, ","); len(dnames) > 0 {
-		name = strings.TrimSpace(dnames[0])
+// Address labels per field, in order of preference, exactly as TeslaMate's
+// geocoder (elixir/lib/teslamate/locations/geocoder.ex) picks them, so
+// addresses written here look the same as the ones TeslaMate writes itself.
+var (
+	roadLabels          = []string{"road", "pedestrian", "footway", "path", "isolated_dwelling", "farm", "mountain_pass", "square", "locality"}
+	neighbourhoodLabels = []string{"neighbourhood", "city_block", "subdivision", "quarter", "suburb", "hamlet", "croft", "borough", "city_district", "ward",
+		"residential", "farmyard", "industrial", "commercial", "allotments", "retail"}
+	cityLabels   = []string{"city", "town", "village", "township", "subcounty", "municipality", "subdistrict"}
+	countyLabels = []string{"county", "district", "department"}
+	stateLabels  = []string{"state", "province", "territory"}
+)
+
+// addressFields holds the text columns of an address derived from one OSM
+// place, mapped the way TeslaMate maps them.
+type addressFields struct {
+	DisplayName   string
+	Name          sql.NullString
+	HouseNumber   sql.NullString
+	Road          sql.NullString
+	Neighbourhood sql.NullString
+	City          sql.NullString
+	County        sql.NullString
+	Postcode      sql.NullString
+	State         sql.NullString
+	StateDistrict sql.NullString
+	Country       sql.NullString
+}
+
+func fieldsFromOsm(o *OsmRevAddress) addressFields {
+	name := nullString(o.Name)
+	if !name.Valid {
+		name = getFirst(o.NameDetails, "name", "alt_name")
 	}
-	raw, _ := json.Marshal(osmAddr.Address)
+	return addressFields{
+		DisplayName:   o.DisplayName,
+		Name:          name,
+		HouseNumber:   getFirst(o.Address, "house_number"),
+		Road:          getFirst(o.Address, roadLabels...),
+		Neighbourhood: getFirst(o.Address, neighbourhoodLabels...),
+		City:          getFirst(o.Address, cityLabels...),
+		County:        getFirst(o.Address, countyLabels...),
+		Postcode:      getFirst(o.Address, "postcode"),
+		State:         getFirst(o.Address, stateLabels...),
+		StateDistrict: getFirst(o.Address, "state_district"),
+		Country:       getFirst(o.Address, "country"),
+	}
+}
+
+func newAddress(osmAddr *OsmRevAddress, pos *Position) *Address {
+	f := fieldsFromOsm(osmAddr)
+	raw := []byte(osmAddr.Raw)
+	if len(raw) == 0 {
+		raw, _ = json.Marshal(osmAddr.Address)
+	}
 	now := time.Now()
 	return &Address{
-		DisplayName:   osmAddr.DisplayName,
+		DisplayName:   f.DisplayName,
 		Latitude:      pos.Latitude,
 		Longitude:     pos.Longitude,
-		Name:          name,
-		HouseNumber:   getOrNull(osmAddr.Address, "housenumber"),
-		Road:          getOrNull(osmAddr.Address, "road"),
-		Neighbourhood: getOrNull(osmAddr.Address, "neighbourhood"),
-		City:          getOrNull(osmAddr.Address, "city"),
-		County:        getOrNull(osmAddr.Address, "county"),
-		Postcode:      getOrNull(osmAddr.Address, "postcode"),
-		State:         getOrNull(osmAddr.Address, "state"),
-		StateDistrict: getOrNull(osmAddr.Address, "state_district"),
-		Country:       getOrNull(osmAddr.Address, "country"),
+		Name:          f.Name,
+		HouseNumber:   f.HouseNumber,
+		Road:          f.Road,
+		Neighbourhood: f.Neighbourhood,
+		City:          f.City,
+		County:        f.County,
+		Postcode:      f.Postcode,
+		State:         f.State,
+		StateDistrict: f.StateDistrict,
+		Country:       f.Country,
 		Raw:           raw,
 		InsertedAt:    now,
 		UpdatedAt:     now,
-		OsmID:         int64(osmAddr.OsmID),
+		OsmID:         osmAddr.OsmID,
 		OsmType:       osmAddr.OsmType,
 	}
 }
 
-func getOrNull(m map[string]interface{}, key string) sql.NullString {
-	v, ok := m[key]
-	if !ok {
-		return sql.NullString{}
+func nullString(s string) sql.NullString {
+	return sql.NullString{String: s, Valid: s != ""}
+}
+
+// getFirst returns the first of keys that m holds as a non-empty string.
+func getFirst(m map[string]interface{}, keys ...string) sql.NullString {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && v != "" {
+			return nullString(v)
+		}
 	}
-	cv, ok := v.(string)
-	if !ok {
-		return sql.NullString{}
-	}
-	return sql.NullString{
-		String: cv,
-		Valid:  true,
-	}
+	return sql.NullString{}
 }
 
 // setIfNull sets column to addressID on one row, unless TeslaMate has filled
