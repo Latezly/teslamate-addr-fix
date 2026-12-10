@@ -37,7 +37,7 @@ After fixed:
       image: waynejz/teslamate-addr-fix
       restart: always
       environment:
-	    - PROXY=http://192.168.0.100:7890    # Set your HTTP proxy
+        - PROXY=http://192.168.0.100:7890    # Set your HTTP proxy
         - DATABASE_USER=teslamate
         - DATABASE_PASS=123456               # Copy from 'teslamate' section
         - DATABASE_NAME=teslamate
@@ -90,6 +90,8 @@ After fixed:
 			teslamate psql host (default "127.0.0.1")
 	-interval int
 			interval (minutes) for running in daemon mode
+	-logfile string
+			also append logs to this file (empty: stdout only) (default "teslamate-addr-fix.log")
 	-password string
 			teslamate psql password
 	-port string
@@ -100,6 +102,8 @@ After fixed:
 			timeout of openstreetmap request (default 5)
 	-user string
 			teslamate psql user (default "teslamate")
+	-useragent string
+			User-Agent sent to openstreetmap (should identify the application) (default "teslamate-addr-fix (+https://github.com/WayneJz/teslamate-addr-fix)")
 	```
 
 - Follow the instruction and start fixing. Run the program with arguments such as `./teslamate-addr-fix -password 123456` , and the log will be printed to the console and appended to `teslamate-addr-fix.log` (change with `-logfile`, or `-logfile ""` to disable the file)
@@ -143,6 +147,7 @@ Of course you can use docker separately to run this tool, but since the tool has
 	- DATABASE_PORT=5432     # port of teslamate postgres (default 5432)
 	- INTERVAL=5             # interval for running in daemon mode (default 5 minutes)
 	- LOG_FILE=/app/fix.log  # also write logs to this file (default: stdout only)
+	- OSM_USER_AGENT=...     # User-Agent sent to openstreetmap (default identifies this tool, as Nominatim requires)
 	```
 
 	After adjust, a restart is required to take effect.

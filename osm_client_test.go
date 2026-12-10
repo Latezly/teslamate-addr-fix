@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -64,5 +65,24 @@ func TestRateLimitAfterSlowRequest(t *testing.T) {
 		if gap < 990*time.Millisecond {
 			t.Errorf("request %d arrived %v after the previous one, want >= 1s", i, gap)
 		}
+	}
+}
+
+// Nominatim's usage policy requires a User-Agent identifying the application.
+func TestDefaultUserAgentIdentifiesApp(t *testing.T) {
+	var got string
+	startFakeNominatim(t, &fakeNominatim{handler: func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("User-Agent")
+		fmt.Fprint(w, `{"place_id":1,"osm_type":"node","osm_id":1,"display_name":"A","address":{}}`)
+	}})
+	old := minQueryInterval
+	minQueryInterval = 0
+	t.Cleanup(func() { minQueryInterval = old })
+
+	if _, err := getAddressByProxy(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "teslamate-addr-fix") || strings.Contains(got, "Mozilla") {
+		t.Fatalf("User-Agent %q does not identify the application", got)
 	}
 }

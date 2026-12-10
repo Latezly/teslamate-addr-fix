@@ -37,7 +37,7 @@
       image: waynejz/teslamate-addr-fix
       restart: always
       environment:
-	    - PROXY=http://192.168.0.100:7890    # 设置你的 HTTP 代理
+        - PROXY=http://192.168.0.100:7890    # 设置你的 HTTP 代理
         - DATABASE_USER=teslamate
         - DATABASE_PASS=123456               # 从 'teslamate' 对应部分复制
         - DATABASE_NAME=teslamate
@@ -91,6 +91,8 @@
 			teslamate psql host (default "127.0.0.1")
 	-interval int
 			interval (minutes) for running in daemon mode
+	-logfile string
+			also append logs to this file (empty: stdout only) (default "teslamate-addr-fix.log")
 	-password string
 			teslamate psql password
 	-port string
@@ -101,6 +103,8 @@
 			timeout of openstreetmap request (default 5)
 	-user string
 			teslamate psql user (default "teslamate")
+	-useragent string
+			User-Agent sent to openstreetmap (should identify the application) (default "teslamate-addr-fix (+https://github.com/WayneJz/teslamate-addr-fix)")
 	```
 
 - 根据指示填充参数然后开始修复. 指定参数执行程序, 比如 `./teslamate-addr-fix -password 123456`, 日志会输出到控制台, 并追加写入 `teslamate-addr-fix.log` (可用 `-logfile` 修改, `-logfile ""` 表示不写文件)
@@ -144,6 +148,7 @@
 	- DATABASE_PORT=5432     # teslamate postgres 端口 (默认 5432)
 	- INTERVAL=5             # 后台模式的检查间隔 (默认 5 分钟)
 	- LOG_FILE=/app/fix.log  # 同时把日志写入该文件 (默认只输出到 stdout)
+	- OSM_USER_AGENT=...     # 发给 openstreetmap 的 User-Agent (默认标识本工具, 这是 Nominatim 的要求)
 	```
 
 	调整后, 必须重启以生效.

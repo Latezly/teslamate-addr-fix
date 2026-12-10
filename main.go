@@ -25,12 +25,15 @@ var (
 
 const defaultLogFile = "teslamate-addr-fix.log"
 
-const UA = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Mobile Safari/537.36"
+// UA identifies this tool to Nominatim, as its usage policy requires
+// (https://operations.osmfoundation.org/policies/nominatim/). Faking a browser
+// User-Agent violates the policy and gets blocked more readily.
+const UA = "teslamate-addr-fix (+https://github.com/WayneJz/teslamate-addr-fix)"
 
 func init() {
 	flag.StringVar(&proxy, "proxy", "", "http proxy (default use system proxy)")
 	flag.IntVar(&timeout, "timeout", 5, "timeout of openstreetmap request")
-	flag.StringVar(&ua, "useragent", UA, "you can define user agent to bypass osm block")
+	flag.StringVar(&ua, "useragent", UA, "User-Agent sent to openstreetmap (should identify the application)")
 
 	flag.StringVar(&host, "host", "127.0.0.1", "teslamate psql host")
 	flag.StringVar(&port, "port", "5432", "teslamate psql port")
