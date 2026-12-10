@@ -73,6 +73,8 @@ func freePort() (uint32, error) {
 	return uint32(l.Addr().(*net.TCPAddr).Port), nil
 }
 
+var testPGPort string
+
 func TestMain(m *testing.M) {
 	if os.Getenv("TEST_LOG") == "" {
 		log.SetOutput(io.Discard)
@@ -93,7 +95,8 @@ func TestMain(m *testing.M) {
 	if err := pg.Start(); err != nil {
 		panic(err)
 	}
-	if err := initPSql("127.0.0.1", strconv.Itoa(int(port)), "teslamate", "secret", "teslamate"); err != nil {
+	testPGPort = strconv.Itoa(int(port))
+	if err := initPSql("127.0.0.1", testPGPort, "teslamate", "secret", "teslamate"); err != nil {
 		pg.Stop()
 		panic(err)
 	}
@@ -571,5 +574,37 @@ func TestTeslamateLanguage(t *testing.T) {
 	mustExec(t, `INSERT INTO settings (language) VALUES ('de')`)
 	if got := teslamateLanguage(); got != "de" {
 		t.Fatalf("want de, got %q", got)
+	}
+}
+
+// Credentials with spaces, quotes, backslashes or '=' must survive being put
+// into the connection string.
+func TestConnectWithSpecialCharacters(t *testing.T) {
+	setupDB(t)
+	const user = `odd user`
+	const pass = `p a's\w=rd`
+	mustExec(t, `CREATE ROLE "odd user" LOGIN PASSWORD 'p a''s\w=rd'`)
+	t.Cleanup(func() { mustExec(t, `DROP ROLE "odd user"`) })
+
+	main := psql
+	t.Cleanup(func() { psql = main })
+
+	if err := initPSql("127.0.0.1", testPGPort, user, pass, "teslamate"); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	var got string
+	if err := psql.Raw("SELECT current_user").Scan(&got).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got != user {
+		t.Fatalf("connected as %q, want %q", got, user)
+	}
+	if sqlDB, err := psql.DB(); err == nil {
+		sqlDB.Close()
+	}
+
+	// A wrong password must still be rejected, proving it is checked.
+	if err := initPSql("127.0.0.1", testPGPort, user, "wrong", "teslamate"); err == nil {
+		t.Fatal("connected with a wrong password; the test server does not check passwords")
 	}
 }

@@ -16,9 +16,16 @@ import (
 
 var psql *gorm.DB
 
+// dsnQuote quotes a value for a keyword/value connection string, so values
+// containing spaces, quotes, backslashes or '=' are passed through intact.
+func dsnQuote(v string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(v) + "'"
+}
+
 func initPSql(host, port, user, password, db string) error {
 
-	dsn := fmt.Sprintf("host=%s user=%s password=%s dbname=%s port=%s", host, user, password, db, port)
+	dsn := fmt.Sprintf("host=%s user=%s password=%s dbname=%s port=%s",
+		dsnQuote(host), dsnQuote(user), dsnQuote(password), dsnQuote(db), dsnQuote(port))
 	var err error
 	if psql, err = gorm.Open(postgres.Open(dsn)); err != nil {
 		return err
