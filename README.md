@@ -163,6 +163,22 @@ Of course you can use docker separately to run this tool, but since the tool has
 
 	A: Drive map in Grafana is a frontend feature, so ensure your working computer (not NAS server) has access to openstreetmap, through web proxy if necessary.
 
+- Q: How do I build the image from source in docker compose (e.g. when the published image is outdated)?
+
+	A: Replace `image:` with a `build:` section. `pull_policy: build` keeps `docker compose pull` from trying to pull the locally built image. If `proxy.golang.org` is unreachable (e.g. in mainland China), set the `GOPROXY` build arg to a mirror:
+
+	```
+	teslamate-addr-fix:
+	  build:
+	    context: https://github.com/Latezly/teslamate-addr-fix.git#main
+	    dockerfile: dockerfile
+	    args:
+	      - GOPROXY=https://goproxy.cn,direct
+	  image: teslamate-addr-fix:local
+	  pull_policy: build
+	  ...
+	```
+
 ## Disclaimer
 
 Only use this program after properly created backups, I am **not** responsible for any data loss or software failure related to this.

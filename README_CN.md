@@ -164,6 +164,22 @@
 
 	A: Grafana drive map 是一个前端特性, 所以应确保你的工作电脑 (而不是 NAS 服务器) 能访问 openstreetmap, 如有必要应当通过网络代理.
 
+- Q: 如何在 docker compose 中从源码构建镜像 (例如发布的镜像版本较旧)?
+
+	A: 把 `image:` 换成 `build:` 配置. `pull_policy: build` 可避免 `docker compose pull` 去拉取本地构建的镜像. 如果访问不了 `proxy.golang.org` (例如在中国大陆), 通过 `GOPROXY` 构建参数指定镜像源:
+
+	```
+	teslamate-addr-fix:
+	  build:
+	    context: https://github.com/Latezly/teslamate-addr-fix.git#main
+	    dockerfile: dockerfile
+	    args:
+	      - GOPROXY=https://goproxy.cn,direct
+	  image: teslamate-addr-fix:local
+	  pull_policy: build
+	  ...
+	```
+
 ## 免责声明
 
 仅当完整创建了备份后才能使用本程序, 本人**不对因使用本程序造成的任何数据丢失或程序错误负责**.
