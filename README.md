@@ -86,6 +86,8 @@ After fixed:
 	Usage of ./teslamate-addr-fix:
 	-db string
 			teslamate psql database (default "teslamate")
+	-dry-run
+			with -retranslate: only log what would change, write nothing
 	-host string
 			teslamate psql host (default "127.0.0.1")
 	-interval int
@@ -100,6 +102,8 @@ After fixed:
 			teslamate psql port (default "5432")
 	-proxy string
 			http proxy (default use system proxy)
+	-retranslate
+			one-off: look up all existing addresses again in the -lang language, rewrite their text, then exit
 	-timeout int
 			timeout of openstreetmap request (default 5)
 	-user string
@@ -178,6 +182,21 @@ Of course you can use docker separately to run this tool, but since the tool has
 	  pull_policy: build
 	  ...
 	```
+
+- Q: How do I switch existing addresses to another language (e.g. Chinese)?
+
+	A: Run a one-off retranslation. It looks up every stored address again in the given language (in batches of 50, like TeslaMate does when its language setting changes) and rewrites the text columns (display name, name, road, neighbourhood, city, county, state, country). House numbers, postcodes and coordinates are kept. **Back up first.** Preview with `-dry-run`, then run it for real:
+
+	```
+	# docker compose (the running container is not affected)
+	docker compose run --rm -e OSM_LANGUAGE=zh teslamate-addr-fix -retranslate -dry-run
+	docker compose run --rm -e OSM_LANGUAGE=zh teslamate-addr-fix -retranslate
+
+	# binary
+	./teslamate-addr-fix -password 123456 -lang zh -retranslate
+	```
+
+	Without a language it uses TeslaMate's language setting. Addresses added later use `OSM_LANGUAGE` (or TeslaMate's setting), so set the same language there to keep them consistent. Running it again only changes rows that differ, so an interrupted run can simply be repeated.
 
 ## Disclaimer
 

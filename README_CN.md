@@ -87,6 +87,8 @@
 	Usage of ./teslamate-addr-fix:
 	-db string
 			teslamate psql database (default "teslamate")
+	-dry-run
+			with -retranslate: only log what would change, write nothing
 	-host string
 			teslamate psql host (default "127.0.0.1")
 	-interval int
@@ -101,6 +103,8 @@
 			teslamate psql port (default "5432")
 	-proxy string
 			http proxy (default use system proxy)
+	-retranslate
+			one-off: look up all existing addresses again in the -lang language, rewrite their text, then exit
 	-timeout int
 			timeout of openstreetmap request (default 5)
 	-user string
@@ -179,6 +183,21 @@
 	  pull_policy: build
 	  ...
 	```
+
+- Q: 如何把已有地址切换为另一种语言 (例如中文)?
+
+	A: 执行一次性的重新翻译. 它会用指定语言把所有已有地址重新查询一遍 (像 TeslaMate 切换语言时一样, 每 50 个一批), 并重写文字字段 (完整地址, 名称, 道路, 街区, 城市, 区县, 省份, 国家). 门牌号, 邮编和坐标保持不变. **执行前请先备份.** 先用 `-dry-run` 预览, 再正式执行:
+
+	```
+	# docker compose (不影响正在运行的容器)
+	docker compose run --rm -e OSM_LANGUAGE=zh teslamate-addr-fix -retranslate -dry-run
+	docker compose run --rm -e OSM_LANGUAGE=zh teslamate-addr-fix -retranslate
+
+	# 二进制程序
+	./teslamate-addr-fix -password 123456 -lang zh -retranslate
+	```
+
+	不指定语言时使用 TeslaMate 中设置的语言. 之后新增的地址使用 `OSM_LANGUAGE` (或 TeslaMate 的设置), 所以要在那里设置相同的语言才能保持一致. 重复执行只会修改有差异的行, 中断后直接再执行一次即可.
 
 ## 免责声明
 

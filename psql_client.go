@@ -253,7 +253,7 @@ func newAddress(osmAddr *OsmRevAddress, pos *Position) *Address {
 	if len(raw) == 0 {
 		raw, _ = json.Marshal(osmAddr.Address)
 	}
-	now := time.Now()
+	now := time.Now().UTC() // TeslaMate stores naive UTC timestamps
 	return &Address{
 		DisplayName:   f.DisplayName,
 		Latitude:      pos.Latitude,
