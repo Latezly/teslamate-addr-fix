@@ -103,6 +103,8 @@
 			teslamate psql port (default "5432")
 	-proxy string
 			http proxy (default use system proxy)
+	-relink
+			with -retranslate: point addresses whose OSM object was replaced at the new object instead of skipping them
 	-retranslate
 			one-off: look up all existing addresses again in the -lang language, rewrite their text, then exit
 	-timeout int
@@ -198,6 +200,8 @@
 	```
 
 	不指定语言时使用 TeslaMate 中设置的语言. 之后新增的地址使用 `OSM_LANGUAGE` (或 TeslaMate 的设置), 所以要在那里设置相同的语言才能保持一致. 重复执行只会修改有差异的行, 中断后直接再执行一次即可.
+
+	如果 OSM 替换了某个地点 (旧 id 已不存在, 同一坐标查到另一个对象), 该地址会被跳过, 日志显示 `osm object changed (way/1 -> way/2)`. 加上 `-relink` 可把这类地址改为指向新对象: 所有字段按新对象重写, 地址 id 不变, 所以行程和充电记录的关联不受影响; 如果新对象已作为另一条地址存在则跳过. 同样建议先加 `-dry-run` 预览.
 
 ## 免责声明
 

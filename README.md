@@ -102,6 +102,8 @@ After fixed:
 			teslamate psql port (default "5432")
 	-proxy string
 			http proxy (default use system proxy)
+	-relink
+			with -retranslate: point addresses whose OSM object was replaced at the new object instead of skipping them
 	-retranslate
 			one-off: look up all existing addresses again in the -lang language, rewrite their text, then exit
 	-timeout int
@@ -197,6 +199,8 @@ Of course you can use docker separately to run this tool, but since the tool has
 	```
 
 	Without a language it uses TeslaMate's language setting. Addresses added later use `OSM_LANGUAGE` (or TeslaMate's setting), so set the same language there to keep them consistent. Running it again only changes rows that differ, so an interrupted run can simply be repeated.
+
+	If OSM has replaced a place (its old id is gone and the same coordinates now give a different object), that address is skipped and the log says `osm object changed (way/1 -> way/2)`. Add `-relink` to point such addresses at the new object instead: all columns are rewritten from it, the address keeps its id so drives and charges stay linked, and it is skipped if the new object is already stored as another address. Preview with `-dry-run` too.
 
 ## Disclaimer
 

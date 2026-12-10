@@ -31,6 +31,8 @@ func newLookupFake() *lookupFake {
 func placeJSON(osmType string, osmID int64, lang string) map[string]interface{} {
 	return map[string]interface{}{
 		"place_id":     osmID,
+		"lat":          "10.5200000",
+		"lon":          "20.3600000",
 		"osm_type":     osmType,
 		"osm_id":       osmID,
 		"name":         fmt.Sprintf("%s Place %d", lang, osmID),
@@ -149,7 +151,7 @@ func TestRetranslateUpdatesInBatches(t *testing.T) {
 	mustExec(t, `INSERT INTO addresses (display_name, latitude, longitude, raw, inserted_at, updated_at, osm_id, osm_type)
 		VALUES ('Unknown', 0, 0, '{}', now(), now(), 0, 'unknown')`)
 
-	st, err := retranslateAddresses(false)
+	st, err := retranslateAddresses(false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +189,7 @@ func TestRetranslateDryRunWritesNothing(t *testing.T) {
 	id := insertAddress(t, "way", 1, 31, 121)
 	before := getAddress(t, id)
 
-	st, err := retranslateAddresses(true)
+	st, err := retranslateAddresses(true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,12 +205,12 @@ func TestRetranslateDryRunWritesNothing(t *testing.T) {
 func TestRetranslateTwiceIsNoop(t *testing.T) {
 	setupRetranslate(t, "zh")
 	id := insertAddress(t, "way", 1, 31, 121)
-	if _, err := retranslateAddresses(false); err != nil {
+	if _, err := retranslateAddresses(false, false); err != nil {
 		t.Fatal(err)
 	}
 	first := getAddress(t, id)
 
-	st, err := retranslateAddresses(false)
+	st, err := retranslateAddresses(false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +233,7 @@ func TestRetranslateFallsBackToReverse(t *testing.T) {
 	f.coordTo[key(31.1, 121.1)] = osmKey("way", 1)
 	f.coordTo[key(31.2, 121.2)] = osmKey("way", 77) // now a different object
 
-	st, err := retranslateAddresses(false)
+	st, err := retranslateAddresses(false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +255,7 @@ func TestRetranslateStopsWhenRefused(t *testing.T) {
 	}
 	f.status = http.StatusTooManyRequests
 
-	_, err := retranslateAddresses(false)
+	_, err := retranslateAddresses(false, false)
 	if !errors.Is(err, errOSMRefused) {
 		t.Fatalf("want errOSMRefused, got %v", err)
 	}
@@ -265,10 +267,110 @@ func TestRetranslateStopsWhenRefused(t *testing.T) {
 func TestRetranslateNeedsLanguage(t *testing.T) {
 	f := setupRetranslate(t, "")
 	insertAddress(t, "way", 1, 31, 121)
-	if _, err := retranslateAddresses(false); err == nil {
+	if _, err := retranslateAddresses(false, false); err == nil {
 		t.Fatal("want an error without a language")
 	}
 	if len(f.langs) != 0 {
 		t.Fatal("requests were sent without a language")
+	}
+}
+
+type osmRow struct {
+	OsmType   string
+	OsmID     int64
+	Latitude  float64
+	Longitude float64
+}
+
+func getOsm(t *testing.T, id int64) osmRow {
+	t.Helper()
+	var r osmRow
+	if err := psql.Raw(`SELECT osm_type, osm_id, latitude, longitude FROM addresses WHERE id = ?`, id).Scan(&r).Error; err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// With relink, an address whose OSM object was replaced is pointed at the
+// new object; drives keep referencing the same address row.
+func TestRetranslateRelink(t *testing.T) {
+	f := setupRetranslate(t, "zh")
+	keep := insertAddress(t, "way", 1, 31.1, 121.1)
+	moved := insertAddress(t, "way", 2, 31.2, 121.2)
+	f.gone[osmKey("way", 2)] = true
+	f.coordTo[key(31.2, 121.2)] = osmKey("way", 77)
+	drive := insertDrive(t, insertPosition(t, 31.2, 121.2), insertPosition(t, 31.1, 121.1))
+	mustExec(t, `UPDATE drives SET start_address_id = ?, end_address_id = ? WHERE id = ?`, moved, keep, drive)
+
+	st, err := retranslateAddresses(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// keep is translated, moved is relinked
+	if st.Relinked != 1 || st.Updated != 2 || st.Skipped != 0 {
+		t.Fatalf("stats: %v", st)
+	}
+	if o := getOsm(t, moved); o.OsmType != "way" || o.OsmID != 77 || o.Latitude != 10.52 || o.Longitude != 20.36 {
+		t.Fatalf("not relinked: %+v", o)
+	}
+	a := getAddress(t, moved)
+	if a.DisplayName != "zh Place 77, zh Road, zh City" || str(a.Name) != "zh Place 77" || str(a.Postcode) != "999999" ||
+		!strings.Contains(a.Raw, `"osm_id": 77`) {
+		t.Errorf("fields not rewritten from the new object: %+v name=%s postcode=%s", a, str(a.Name), str(a.Postcode))
+	}
+	if got := getDrive(t, drive); got.StartAddressID == nil || *got.StartAddressID != moved {
+		t.Errorf("drive no longer points at the same address row: %+v", got)
+	}
+
+	// Rerun: the row now is the new object and is simply unchanged.
+	st, err = retranslateAddresses(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Relinked != 0 || st.Updated != 0 || st.Unchanged != 2 {
+		t.Fatalf("second run: %v", st)
+	}
+}
+
+// If the new object is already stored as another address, relinking would
+// create a second row for it, so the address is skipped.
+func TestRetranslateRelinkSkipsKnownObject(t *testing.T) {
+	f := setupRetranslate(t, "zh")
+	moved := insertAddress(t, "way", 2, 31.2, 121.2)
+	insertAddress(t, "way", 77, 10.52, 20.36)
+	f.gone[osmKey("way", 2)] = true
+	f.coordTo[key(31.2, 121.2)] = osmKey("way", 77)
+	before := getAddress(t, moved)
+
+	st, err := retranslateAddresses(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Relinked != 0 || st.Skipped != 1 {
+		t.Fatalf("stats: %v", st)
+	}
+	if o := getOsm(t, moved); o.OsmID != 2 {
+		t.Fatalf("relinked onto an object that already has an address: %+v", o)
+	}
+	if after := getAddress(t, moved); !reflect.DeepEqual(after, before) {
+		t.Fatal("skipped row was modified")
+	}
+}
+
+func TestRetranslateRelinkDryRun(t *testing.T) {
+	f := setupRetranslate(t, "zh")
+	moved := insertAddress(t, "way", 2, 31.2, 121.2)
+	f.gone[osmKey("way", 2)] = true
+	f.coordTo[key(31.2, 121.2)] = osmKey("way", 77)
+
+	st, err := retranslateAddresses(true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Relinked != 1 {
+		t.Fatalf("dry run should report the relink: %v", st)
+	}
+	if o := getOsm(t, moved); o.OsmID != 2 {
+		t.Fatalf("dry run wrote the relink: %+v", o)
 	}
 }

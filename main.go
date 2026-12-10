@@ -24,6 +24,7 @@ var (
 	lang     string
 
 	retranslate bool
+	relink      bool
 	dryRun      bool
 )
 
@@ -48,6 +49,7 @@ func init() {
 	flag.IntVar(&interval, "interval", 0, "interval (minutes) for running in daemon mode")
 	flag.StringVar(&logFile, "logfile", defaultLogFile, "also append logs to this file (empty: stdout only)")
 	flag.BoolVar(&retranslate, "retranslate", false, "one-off: look up all existing addresses again in the -lang language, rewrite their text, then exit")
+	flag.BoolVar(&relink, "relink", false, "with -retranslate: point addresses whose OSM object was replaced at the new object instead of skipping them")
 	flag.BoolVar(&dryRun, "dry-run", false, "with -retranslate: only log what would change, write nothing")
 }
 
@@ -100,7 +102,7 @@ func main() {
 	osmLanguage = lang
 
 	if retranslate {
-		st, err := retranslateAddresses(dryRun)
+		st, err := retranslateAddresses(dryRun, relink)
 		log.Printf("retranslate finished: %v", st)
 		if err != nil {
 			log.Fatalf("retranslate stopped: %v (rows updated so far are kept; run again to continue)", err)

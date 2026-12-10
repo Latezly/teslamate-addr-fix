@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -102,11 +103,12 @@ func lookupPlaces(addrs []*storedAddress) (map[string]*OsmRevAddress, error) {
 
 type retranslateStats struct {
 	Total, Updated, Unchanged, Skipped, Failed int
+	Relinked                                   int // part of Updated
 }
 
 func (s retranslateStats) String() string {
-	return fmt.Sprintf("total=%d updated=%d unchanged=%d skipped=%d failed=%d",
-		s.Total, s.Updated, s.Unchanged, s.Skipped, s.Failed)
+	return fmt.Sprintf("total=%d updated=%d (relinked=%d) unchanged=%d skipped=%d failed=%d",
+		s.Total, s.Updated, s.Relinked, s.Unchanged, s.Skipped, s.Failed)
 }
 
 // retranslateAddresses looks up every stored address again in osmLanguage and
@@ -115,11 +117,13 @@ func (s retranslateStats) String() string {
 //
 // Addresses are fetched by OSM id in batches; one that the lookup does not
 // return is reverse-geocoded at its coordinates and only updated if that
-// still yields the same OSM object. Each row is updated on its own, so an
+// still yields the same OSM object. If it yields a different object (OSM
+// replaced the old one), the address is skipped, or with relink pointed at
+// the new object, see relinkAddress. Each row is updated on its own, so an
 // interrupted run keeps what it has done and can simply be run again.
 //
 // It stops with an error when OSM refuses requests or on a database error.
-func retranslateAddresses(dryRun bool) (retranslateStats, error) {
+func retranslateAddresses(dryRun, relink bool) (retranslateStats, error) {
 	var st retranslateStats
 	if osmLanguage == "" {
 		return st, errors.New("no language to translate to: set -lang / OSM_LANGUAGE, or a language in TeslaMate's settings")
@@ -176,9 +180,22 @@ func retranslateAddresses(dryRun bool) (retranslateStats, error) {
 					continue
 				}
 				if place.OsmID != a.OsmID || place.OsmType != a.OsmType {
-					log.Printf("address id=%d: osm object changed (%s -> %s), skipping",
-						a.ID, osmKey(a.OsmType, a.OsmID), osmKey(place.OsmType, place.OsmID))
-					st.Skipped++
+					if !relink {
+						log.Printf("address id=%d: osm object changed (%s -> %s), skipping (-relink would point it at the new object)",
+							a.ID, osmKey(a.OsmType, a.OsmID), osmKey(place.OsmType, place.OsmID))
+						st.Skipped++
+						continue
+					}
+					done, err := relinkAddress(a, place, dryRun)
+					if err != nil {
+						return st, err
+					}
+					if done {
+						st.Updated++
+						st.Relinked++
+					} else {
+						st.Skipped++
+					}
 					continue
 				}
 			}
@@ -203,4 +220,63 @@ func retranslateAddresses(dryRun bool) (retranslateStats, error) {
 		}
 	}
 	return st, nil
+}
+
+// relinkAddress points address a, whose OSM object OSM has replaced, at the
+// new object place: every column is rewritten the way TeslaMate would store
+// place as a new address, but the row keeps its id, so the drives and
+// charges referencing it are unaffected. It reports whether it relinked.
+//
+// If place is already stored as another address, relinking would create a
+// second row for the same OSM object, so a is left alone. The update only
+// applies while the row still holds the old object, so reruns are harmless.
+func relinkAddress(a *storedAddress, place *OsmRevAddress, dryRun bool) (bool, error) {
+	from, to := osmKey(a.OsmType, a.OsmID), osmKey(place.OsmType, place.OsmID)
+
+	var existing int64
+	err := psql.Table("addresses").Select("id").
+		Where("osm_type = ? AND osm_id = ?", place.OsmType, place.OsmID).Limit(1).Scan(&existing).Error
+	if err != nil {
+		return false, fmt.Errorf("check address for %s: %w", to, err)
+	}
+	if existing > 0 {
+		log.Printf("address id=%d: osm object changed (%s -> %s), but %s is already address id=%d, skipping",
+			a.ID, from, to, to, existing)
+		return false, nil
+	}
+
+	f := fieldsFromOsm(place)
+	if dryRun {
+		log.Printf("address id=%d would be relinked %s -> %s: %q -> %q", a.ID, from, to, a.DisplayName, f.DisplayName)
+		return true, nil
+	}
+
+	cols := translatedColumns(f)
+	cols["osm_type"] = place.OsmType
+	cols["osm_id"] = place.OsmID
+	cols["house_number"] = f.HouseNumber
+	cols["postcode"] = f.Postcode
+	if lat, err := strconv.ParseFloat(place.Lat, 64); err == nil {
+		cols["latitude"] = lat
+	}
+	if lon, err := strconv.ParseFloat(place.Lon, 64); err == nil {
+		cols["longitude"] = lon
+	}
+	if len(place.Raw) > 0 {
+		cols["raw"] = []byte(place.Raw)
+	}
+	cols["updated_at"] = time.Now().UTC()
+
+	res := psql.Table("addresses").
+		Where("id = ? AND osm_type = ? AND osm_id = ?", a.ID, a.OsmType, a.OsmID).
+		Updates(cols)
+	if res.Error != nil {
+		return false, fmt.Errorf("relink address id=%d: %w", a.ID, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		log.Printf("address id=%d changed meanwhile, not relinked", a.ID)
+		return false, nil
+	}
+	log.Printf("address id=%d relinked %s -> %s: %q -> %q", a.ID, from, to, a.DisplayName, f.DisplayName)
+	return true, nil
 }
