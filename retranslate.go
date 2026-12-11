@@ -286,10 +286,8 @@ func relinkAddress(a *storedAddress, place *OsmRevAddress, dryRun bool) (bool, e
 	cols["osm_id"] = place.OsmID
 	cols["house_number"] = f.HouseNumber
 	cols["postcode"] = f.Postcode
-	if lat, err := strconv.ParseFloat(place.Lat, 64); err == nil {
+	if lat, lon, ok := placeCoords(place); ok {
 		cols["latitude"] = lat
-	}
-	if lon, err := strconv.ParseFloat(place.Lon, 64); err == nil {
 		cols["longitude"] = lon
 	}
 	if len(place.Raw) > 0 {

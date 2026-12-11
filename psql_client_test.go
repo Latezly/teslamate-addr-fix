@@ -694,3 +694,36 @@ func TestFollowTeslamateLanguage(t *testing.T) {
 		t.Fatalf("language change not followed: got %q", osmLanguage)
 	}
 }
+
+// Like TeslaMate, an address stores the coordinates of the OSM place, not of
+// the car's position that was looked up.
+func TestAddressStoresPlaceCoordinates(t *testing.T) {
+	setupDB(t)
+	startFakeNominatim(t, &fakeNominatim{handler: func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"place_id":1,"osm_type":"way","osm_id":42,"lat":"39.9100000","lon":"116.4000000",`+
+			`"display_name":"Some Road, Some City","address":{"road":"Some Road","city":"Some City"}}`)
+	}})
+	c := insertCharge(t, insertPosition(t, 39.9042, 116.4074))
+
+	runFix(t)
+
+	var lat, lon float64
+	if err := psql.Raw(`SELECT latitude, longitude FROM addresses WHERE id = ?`, getChargeAddr(t, c)).Row().Scan(&lat, &lon); err != nil {
+		t.Fatal(err)
+	}
+	if lat != 39.91 || lon != 116.4 {
+		t.Fatalf("stored %v,%v, want the place's 39.91,116.4", lat, lon)
+	}
+}
+
+// Without coordinates from OSM, the looked-up position is stored instead.
+func TestNewAddressWithoutPlaceCoordinates(t *testing.T) {
+	o, err := parseOsmPlace([]byte(`{"osm_type":"node","osm_id":1,"display_name":"A","address":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newAddress(o, &Position{Latitude: -33.8688, Longitude: 151.2093})
+	if a.Latitude != -33.8688 || a.Longitude != 151.2093 {
+		t.Fatalf("got %v,%v, want the position", a.Latitude, a.Longitude)
+	}
+}

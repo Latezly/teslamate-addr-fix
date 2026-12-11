@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -278,8 +279,24 @@ func fieldsFromOsm(o *OsmRevAddress) addressFields {
 	}
 }
 
+// placeCoords returns the coordinates of the OSM place itself, which
+// TeslaMate stores as an address's latitude/longitude (not the car's
+// position). ok is false if OSM sent no usable coordinates.
+func placeCoords(o *OsmRevAddress) (lat, lon float64, ok bool) {
+	lat, errLat := strconv.ParseFloat(o.Lat, 64)
+	lon, errLon := strconv.ParseFloat(o.Lon, 64)
+	return lat, lon, errLat == nil && errLon == nil
+}
+
+// newAddress builds the address TeslaMate would store for osmAddr. pos, the
+// position that was looked up, only supplies the coordinates if OSM sent
+// none.
 func newAddress(osmAddr *OsmRevAddress, pos *Position) *Address {
 	f := fieldsFromOsm(osmAddr)
+	lat, lon, ok := placeCoords(osmAddr)
+	if !ok {
+		lat, lon = pos.Latitude, pos.Longitude
+	}
 	if fillNames && needsFallbackName(f) {
 		f.Name = fallbackName(f)
 	}
@@ -290,8 +307,8 @@ func newAddress(osmAddr *OsmRevAddress, pos *Position) *Address {
 	now := time.Now().UTC() // TeslaMate stores naive UTC timestamps
 	return &Address{
 		DisplayName:   f.DisplayName,
-		Latitude:      pos.Latitude,
-		Longitude:     pos.Longitude,
+		Latitude:      lat,
+		Longitude:     lon,
 		Name:          f.Name,
 		HouseNumber:   f.HouseNumber,
 		Road:          f.Road,
