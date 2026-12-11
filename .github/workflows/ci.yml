@@ -18,13 +18,16 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       # Latest 1.26 patch release, like the golang:1.26-alpine build image
-      # (go.mod's "go 1.26.0" is only the minimum version).
-      - uses: actions/setup-go@v6
+      # (go.mod's "go 1.26.0" is only the minimum version). check-latest
+      # skips the runner's preinstalled Go, which can lag a patch release
+      # behind and then fails govulncheck on already fixed stdlib bugs.
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26.x'
+          check-latest: true
 
       - name: gofmt
         run: |
@@ -40,7 +43,7 @@ jobs:
 
       # The tests start a real PostgreSQL (embedded-postgres), downloaded on
       # first use; cache it between runs.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.embedded-postgres-go
           key: embedded-postgres-${{ runner.os }}-${{ hashFiles('go.sum') }}
@@ -61,7 +64,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Image name
         # GHCR requires lower case; the owner (Latezly) is not.
@@ -69,17 +72,17 @@ jobs:
 
       # The build stage cross-compiles natively; QEMU is only needed for the
       # final stage's `apk add` on arm.
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
           tags: |
@@ -88,7 +91,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           file: dockerfile
