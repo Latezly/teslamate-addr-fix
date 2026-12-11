@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -180,5 +181,42 @@ func TestReverseRequestParams(t *testing.T) {
 		if q.Get(k) != v {
 			t.Errorf("%s = %q, want %q", k, q.Get(k), v)
 		}
+	}
+}
+
+// Answers without a place are reported as unknownPlaceError carrying the
+// response, which TeslaMate keeps as raw of its "Unknown" address. Other
+// failures are not.
+func TestReverseUnknownPlace(t *testing.T) {
+	old := minQueryInterval
+	minQueryInterval = 0
+	t.Cleanup(func() { minQueryInterval = old })
+
+	for body, unknown := range map[string]bool{
+		`{"error":"Unable to geocode"}`:                            true,
+		`{"place_id":1,"display_name":"no osm object"}`:            true,
+		`{"place_id":1,"osm_type":null,"osm_id":null}`:             true,
+		`{"place_id":1,"osm_type":"node","osm_id":1,"address":{}}`: false,
+	} {
+		startFakeNominatim(t, &fakeNominatim{handler: func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, body)
+		}})
+		_, err := getAddressByProxy(1, 2)
+		var u *unknownPlaceError
+		if got := errors.As(err, &u); got != unknown {
+			t.Errorf("%s: unknown place = %v (err %v), want %v", body, got, err, unknown)
+			continue
+		}
+		if unknown && string(u.Raw) != body {
+			t.Errorf("%s: raw = %s", body, u.Raw)
+		}
+	}
+
+	startFakeNominatim(t, &fakeNominatim{handler: func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}})
+	var u *unknownPlaceError
+	if _, err := getAddressByProxy(1, 2); err == nil || errors.As(err, &u) {
+		t.Errorf("HTTP 500 must be a plain error, got %v", err)
 	}
 }

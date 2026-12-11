@@ -374,18 +374,40 @@ func TestFailedCoordinateIsBackedOff(t *testing.T) {
 }
 
 // Nominatim answers unresolvable coordinates with HTTP 200 and an "error"
-// field. That must not create an empty address or link drives to it.
-func TestUnresolvableCoordinateIsNotSaved(t *testing.T) {
+// field. Like TeslaMate, such ends are linked to one shared "Unknown" address
+// (osm_type 'unknown', osm_id 0), so they are not asked for again every hour,
+// and no empty address is saved.
+func TestUnresolvableCoordinateIsLinkedToUnknown(t *testing.T) {
 	g := setupDB(t)
 	g.unresolvable[key(0.5, -160.5)] = true // middle of the Pacific
 	g.unresolvable[key(-60.5, -100.5)] = true
 	ocean1 := insertDrive(t, insertPosition(t, 0.5, -160.5), insertPosition(t, 39.9042, 116.4074))
 	ocean2 := insertDrive(t, insertPosition(t, -60.5, -100.5), insertPosition(t, 31.2304, 121.4737))
+	ch := insertCharge(t, insertPosition(t, 0.5, -160.5))
 
 	runFix(t)
 
+	var unknown []struct {
+		ID          int64
+		DisplayName string
+		Latitude    float64
+		Longitude   float64
+		Error       string
+	}
+	err := psql.Raw(`SELECT id, display_name, latitude, longitude, raw->>'error' AS error FROM addresses
+		WHERE osm_type = 'unknown' AND osm_id = 0`).Scan(&unknown).Error
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unknown) != 1 {
+		t.Fatalf("want exactly 1 unknown address, got %+v", unknown)
+	}
+	u := unknown[0]
+	if u.DisplayName != "Unknown" || u.Latitude != 0 || u.Longitude != 0 || u.Error != "Unable to geocode" {
+		t.Errorf("unknown address not stored like TeslaMate does: %+v", u)
+	}
 	var junk int64
-	if err := psql.Raw(`SELECT count(*) FROM addresses WHERE osm_id = 0 OR osm_type = '' OR display_name = ''`).Scan(&junk).Error; err != nil {
+	if err := psql.Raw(`SELECT count(*) FROM addresses WHERE osm_type = '' OR display_name = ''`).Scan(&junk).Error; err != nil {
 		t.Fatal(err)
 	}
 	if junk != 0 {
@@ -393,12 +415,42 @@ func TestUnresolvableCoordinateIsNotSaved(t *testing.T) {
 	}
 	for _, id := range []int64{ocean1, ocean2} {
 		got := getDrive(t, id)
-		if got.StartAddressID != nil {
-			t.Errorf("drive %d: start linked to address %d for an unresolvable coordinate", id, *got.StartAddressID)
+		if got.StartAddressID == nil || *got.StartAddressID != u.ID {
+			t.Errorf("drive %d: start not linked to the unknown address: %+v", id, got)
 		}
-		if got.EndAddressID == nil {
-			t.Errorf("drive %d: end address should be fixed", id)
+		if got.EndAddressID == nil || *got.EndAddressID == u.ID {
+			t.Errorf("drive %d: end should get a real address: %+v", id, got)
 		}
+	}
+	if a := getChargeAddr(t, ch); a == nil || *a != u.ID {
+		t.Errorf("charge not linked to the unknown address: %v", a)
+	}
+	if len(failedCoords) != 0 {
+		t.Errorf("unresolvable coordinates were backed off for a retry: %v", failedCoords)
+	}
+
+	calls := g.totalCalls()
+	runFix(t)
+	if n := g.totalCalls() - calls; n != 0 {
+		t.Errorf("next round sent %d more OSM requests, want 0", n)
+	}
+}
+
+// An existing "Unknown" address (e.g. inserted by TeslaMate) is reused.
+func TestUnknownAddressIsReused(t *testing.T) {
+	g := setupDB(t)
+	g.unresolvable[key(0.5, -160.5)] = true
+	mustExec(t, `INSERT INTO addresses (id, display_name, latitude, longitude, raw, inserted_at, updated_at, osm_id, osm_type)
+		VALUES (900, 'Unknown', 0, 0, '{}', now(), now(), 0, 'unknown')`)
+	ch := insertCharge(t, insertPosition(t, 0.5, -160.5))
+
+	runFix(t)
+
+	if a := getChargeAddr(t, ch); a == nil || *a != 900 {
+		t.Fatalf("want charge linked to TeslaMate's unknown address 900, got %v", a)
+	}
+	if n := countAddresses(t); n != 1 {
+		t.Fatalf("want 1 address, got %d", n)
 	}
 }
 

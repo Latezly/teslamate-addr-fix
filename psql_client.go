@@ -168,11 +168,20 @@ func (r *resolver) addressFor(positionID int64) (int64, error) {
 		return 0, nil
 	}
 
+	var addr *Address
 	osmAddr, err := getAddressByProxy(pos.Latitude, pos.Longitude)
-	if errors.Is(err, errOSMRefused) {
+	var unknown *unknownPlaceError
+	switch {
+	case err == nil:
+		addr = newAddress(osmAddr, pos)
+	case errors.Is(err, errOSMRefused):
 		return 0, err
-	}
-	if err != nil {
+	case errors.As(err, &unknown):
+		// Like TeslaMate: link to the shared "Unknown" address instead of
+		// asking OSM again and again for a place it does not have.
+		log.Printf("no address at lat=%v, lon=%v, linking to the unknown address: %v", pos.Latitude, pos.Longitude, err)
+		addr = unknownAddress(unknown.Raw)
+	default:
 		log.Printf("get address from osm failed, lat=%v, lon=%v, retry after %v, err=%v", pos.Latitude, pos.Longitude, failedRetryAfter, err)
 		failedCoords[k] = time.Now().Add(failedRetryAfter)
 		r.cache[k] = 0
@@ -180,7 +189,7 @@ func (r *resolver) addressFor(positionID int64) (int64, error) {
 	}
 	delete(failedCoords, k)
 
-	id, err := r.saveAddress(osmAddr, pos)
+	id, err := r.saveAddress(addr)
 	if err != nil {
 		return 0, err
 	}
@@ -188,12 +197,12 @@ func (r *resolver) addressFor(positionID int64) (int64, error) {
 	return id, nil
 }
 
-// saveAddress returns the id of the address matching osmAddr, inserting it if
-// TeslaMate does not know it yet.
-func (r *resolver) saveAddress(osmAddr *OsmRevAddress, pos *Position) (int64, error) {
+// saveAddress returns the id of the stored address for the OSM object of
+// newAddr, inserting newAddr if TeslaMate does not know that object yet.
+func (r *resolver) saveAddress(newAddr *Address) (int64, error) {
 	existing := &Address{}
 	find := func() error {
-		return r.db.Table("addresses").Where("osm_id = ? AND osm_type = ?", osmAddr.OsmID, osmAddr.OsmType).Limit(1).Find(existing).Error
+		return r.db.Table("addresses").Where("osm_id = ? AND osm_type = ?", newAddr.OsmID, newAddr.OsmType).Limit(1).Find(existing).Error
 	}
 	if err := find(); err != nil {
 		return 0, err
@@ -204,17 +213,16 @@ func (r *resolver) saveAddress(osmAddr *OsmRevAddress, pos *Position) (int64, er
 
 	// TeslaMate may insert the same OSM object concurrently; on a unique
 	// conflict keep its row and use that one.
-	newAddr := newAddress(osmAddr, pos)
 	res := r.db.Table("addresses").Clauses(clause.OnConflict{DoNothing: true}).Create(newAddr)
 	if res.Error != nil {
-		return 0, fmt.Errorf("insert address osm=%v/%v: %w", osmAddr.OsmType, osmAddr.OsmID, res.Error)
+		return 0, fmt.Errorf("insert address osm=%v/%v: %w", newAddr.OsmType, newAddr.OsmID, res.Error)
 	}
 	if res.RowsAffected == 0 {
 		if err := find(); err != nil {
 			return 0, err
 		}
 		if existing.ID == 0 {
-			return 0, fmt.Errorf("address insert conflicted but no row found, osm=%v/%v", osmAddr.OsmType, osmAddr.OsmID)
+			return 0, fmt.Errorf("address insert conflicted but no row found, osm=%v/%v", newAddr.OsmType, newAddr.OsmID)
 		}
 		return existing.ID, nil
 	}
@@ -299,6 +307,24 @@ func newAddress(osmAddr *OsmRevAddress, pos *Position) *Address {
 		UpdatedAt:     now,
 		OsmID:         osmAddr.OsmID,
 		OsmType:       osmAddr.OsmType,
+	}
+}
+
+// unknownAddress is the address TeslaMate stores for coordinates OSM has no
+// place for: one shared row with osm_type "unknown" and osm_id 0, which all
+// such drives and charges point at. raw is OSM's answer.
+func unknownAddress(raw json.RawMessage) *Address {
+	if len(raw) == 0 {
+		raw = json.RawMessage("{}")
+	}
+	now := time.Now().UTC()
+	return &Address{
+		DisplayName: "Unknown",
+		OsmType:     "unknown",
+		OsmID:       0,
+		Raw:         []byte(raw),
+		InsertedAt:  now,
+		UpdatedAt:   now,
 	}
 }
 
