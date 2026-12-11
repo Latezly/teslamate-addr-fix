@@ -2,7 +2,6 @@ package main
 
 import (
 	"flag"
-	"fmt"
 	"io"
 	"log"
 	"os"
@@ -89,12 +88,13 @@ func main() {
 	flag.Parse()
 	loadEnvInDocker()
 
-	if password == "" {
-		fmt.Println("must specify teslamate database password")
-		return
-	}
-
 	setupLog()
+
+	if password == "" {
+		// Exit non-zero so docker reports the container as failed instead
+		// of a clean exit.
+		log.Fatal("must specify teslamate database password (-password, or DATABASE_PASS in docker)")
+	}
 
 	if err := initPSql(host, port, user, password, db); err != nil {
 		log.Fatalf("connect to teslamate database failed: %v", err)
