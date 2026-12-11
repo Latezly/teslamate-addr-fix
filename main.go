@@ -26,6 +26,10 @@ var (
 	retranslate bool
 	relink      bool
 	dryRun      bool
+
+	// followLanguage is set when no language was given: osmLanguage then
+	// tracks TeslaMate's language setting, re-read every round.
+	followLanguage bool
 )
 
 const defaultLogFile = "teslamate-addr-fix.log"
@@ -38,7 +42,7 @@ const UA = "teslamate-addr-fix (+https://github.com/WayneJz/teslamate-addr-fix)"
 func init() {
 	flag.StringVar(&proxy, "proxy", "", "http proxy (default use system proxy)")
 	flag.IntVar(&timeout, "timeout", 0, "timeout (seconds) of openstreetmap requests (default 5, or 30 with -retranslate)")
-	flag.StringVar(&lang, "lang", "", "address language sent to openstreetmap, e.g. en, zh, de (default: teslamate's language setting)")
+	flag.StringVar(&lang, "lang", "", "address language sent to openstreetmap, e.g. en, zh, de (default: follow teslamate's language setting)")
 	flag.StringVar(&ua, "useragent", UA, "User-Agent sent to openstreetmap (should identify the application)")
 
 	flag.StringVar(&host, "host", "127.0.0.1", "teslamate psql host")
@@ -99,6 +103,7 @@ func main() {
 		log.Fatalf("invalid proxy %q: %v", proxy, err)
 	}
 	if lang == "" {
+		followLanguage = true
 		lang = teslamateLanguage()
 	}
 	osmLanguage = lang
@@ -112,7 +117,8 @@ func main() {
 		return
 	}
 
-	log.Printf("started, db=%v@%v:%v/%v, interval=%v min, language=%q, fill_names=%v", user, host, port, db, interval, lang, fillNames)
+	log.Printf("started, db=%v@%v:%v/%v, interval=%v min, language=%q (following teslamate: %v), fill_names=%v",
+		user, host, port, db, interval, osmLanguage, followLanguage, fillNames)
 
 	runRound()
 
@@ -156,6 +162,9 @@ func osmTimeout(configured int, retranslate bool) int {
 }
 
 func runRound() {
+	if followLanguage {
+		followTeslamateLanguage()
+	}
 	if err := fixBrokenAddresses(); err != nil {
 		log.Printf("repair round stopped early, will retry next round: %v", err)
 	}

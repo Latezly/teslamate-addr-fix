@@ -33,16 +33,39 @@ func initPSql(host, port, user, password, db string) error {
 	return nil
 }
 
-// teslamateLanguage returns the language configured in TeslaMate's settings,
-// which TeslaMate passes to OSM when it geocodes addresses itself. It returns
-// "" if the setting cannot be read (e.g. an old TeslaMate without it).
-func teslamateLanguage() string {
+// readTeslamateLanguage reads the language configured in TeslaMate's
+// settings, which TeslaMate passes to OSM when it geocodes addresses itself.
+func readTeslamateLanguage() (string, error) {
 	var lang sql.NullString
 	if err := psql.Raw("SELECT language FROM settings ORDER BY id LIMIT 1").Scan(&lang).Error; err != nil {
+		return "", err
+	}
+	return lang.String, nil
+}
+
+// teslamateLanguage returns TeslaMate's language setting, or "" if it cannot
+// be read (e.g. an old TeslaMate without it).
+func teslamateLanguage() string {
+	lang, err := readTeslamateLanguage()
+	if err != nil {
 		log.Printf("cannot read teslamate language setting, using osm default: %v", err)
 		return ""
 	}
-	return lang.String
+	return lang
+}
+
+// followTeslamateLanguage switches osmLanguage to TeslaMate's current
+// language setting, so a language changed in TeslaMate while the daemon runs
+// is used for the addresses added from then on. If the setting cannot be
+// read, the current language is kept (and nothing is logged, as this runs
+// every round).
+func followTeslamateLanguage() {
+	lang, err := readTeslamateLanguage()
+	if err != nil || lang == osmLanguage {
+		return
+	}
+	log.Printf("teslamate language changed from %q to %q, new addresses use it from now on", osmLanguage, lang)
+	osmLanguage = lang
 }
 
 type Drive struct {

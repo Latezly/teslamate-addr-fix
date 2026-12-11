@@ -613,3 +613,32 @@ func TestConnectWithSpecialCharacters(t *testing.T) {
 		t.Fatal("connected with a wrong password; the test server does not check passwords")
 	}
 }
+
+// Without an explicit language the daemon follows TeslaMate's setting, also
+// when it is changed while running, and keeps the current one if the setting
+// cannot be read.
+func TestFollowTeslamateLanguage(t *testing.T) {
+	setupDB(t)
+	old := osmLanguage
+	t.Cleanup(func() { osmLanguage = old })
+
+	osmLanguage = "en"
+	followTeslamateLanguage() // no settings table
+	if osmLanguage != "en" {
+		t.Fatalf("unreadable setting changed the language to %q", osmLanguage)
+	}
+
+	mustExec(t, `CREATE TABLE settings (id serial PRIMARY KEY, language text NOT NULL DEFAULT 'en')`)
+	t.Cleanup(func() { mustExec(t, `DROP TABLE settings`) })
+	mustExec(t, `INSERT INTO settings (language) VALUES ('en')`)
+	followTeslamateLanguage()
+	if osmLanguage != "en" {
+		t.Fatalf("want en, got %q", osmLanguage)
+	}
+
+	mustExec(t, `UPDATE settings SET language = 'zh'`)
+	followTeslamateLanguage()
+	if osmLanguage != "zh" {
+		t.Fatalf("language change not followed: got %q", osmLanguage)
+	}
+}
