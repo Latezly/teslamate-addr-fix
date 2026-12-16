@@ -1,0 +1,303 @@
+# CI for the Gitea mirror. Gitea runs .gitea/workflows instead of
+# .github/workflows once this directory exists; GitHub ignores it.
+#
+# No `uses:` actions on purpose: act_runner clones every action from
+# github.com before a job starts, and that clone is unreliable from the
+# runner. Every step is plain shell, so only the Gitea server, Docker Hub
+# (through the runner host daemon's registry mirrors, if any) and the Go
+# module proxy have to be reachable.
+#
+# Settings (repository Settings -> Actions):
+#   secret   REGISTRY_TOKEN  required: access token of the repository owner
+#                            with write:package scope, used to push to this
+#                            Gitea's container registry (the job's automatic
+#                            token cannot log in to it)
+#   variable GOPROXY         Go module proxy, e.g. https://goproxy.cn,direct
+#                            where proxy.golang.org is unreachable
+#   variable ALPINE_MIRROR   Alpine package mirror for the image build, e.g.
+#                            https://mirrors.aliyun.com/alpine. A Gitea
+#                            variable (repository, owner or instance level)
+#                            or else an ALPINE_MIRROR env var the runner
+#                            gives its jobs; neither set: the official
+#                            dl-cdn.alpinelinux.org
+#
+# Optionally the same image also goes to a Harbor registry:
+#   variable HARBOR_IMAGE    image name without tag, e.g.
+#                            harbor.example.com/project/teslamate-addr-fix;
+#                            unset: Harbor is skipped
+#   variable HARBOR_USER     Harbor user, e.g. a robot account robot$project+ci
+#   secret   HARBOR_TOKEN    its password or robot secret (needs push access
+#                            to the project)
+#
+# Optionally the Harbor image is signed with cosign (Gitea's registry does
+# not understand signatures, so it is not signed there):
+#   secret   COSIGN_PRIVATE_KEY  contents of cosign.key from
+#                                `cosign generate-key-pair`; unset: no signing
+#   secret   COSIGN_PASSWORD     its password
+# Signatures are not uploaded to the public Rekor transparency log, so
+# verify with: cosign verify --key cosign.pub --insecure-ignore-tlog <image>
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ gitea.workflow }}-${{ gitea.ref }}
+  cancel-in-progress: ${{ gitea.event_name == 'pull_request' }}
+
+env:
+  GOPROXY: ${{ vars.GOPROXY || 'https://proxy.golang.org,direct' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Same Go as the golang:1.26-alpine build image. Debian based, so
+    # `go test -race` has the C toolchain it needs.
+    container:
+      image: golang:1.26
+    env:
+      TOKEN: ${{ gitea.token }}
+    steps:
+      - name: Checkout
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraHeader="Authorization: basic $auth" \
+            fetch -q --depth=1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      # Pinned, so a new staticcheck release cannot fail an unchanged commit.
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
+      # The tests start a real PostgreSQL (embedded-postgres), which refuses
+      # to run as root, and job containers run as root: test as a plain user
+      # that owns the checkout and the module cache filled by go vet.
+      - name: go test
+        run: |
+          useradd -m ci
+          chown -R ci . "$(go env GOMODCACHE)"
+          setpriv --reuid=ci --regid=ci --init-groups \
+            env HOME=/home/ci go test -race -count=1 ./...
+
+  # Pushes to main and v* tags publish a multi-arch image to this Gitea's
+  # container registry (and Harbor, if configured), but only after the
+  # tests passed.
+  image:
+    needs: test
+    if: gitea.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      TOKEN: ${{ gitea.token }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+      REGISTRY_USER: ${{ gitea.repository_owner }}
+      HARBOR_IMAGE: ${{ vars.HARBOR_IMAGE }}
+      HARBOR_USER: ${{ vars.HARBOR_USER }}
+      HARBOR_TOKEN: ${{ secrets.HARBOR_TOKEN }}
+      # Not named ALPINE_MIRROR: an empty value would hide the runner's own.
+      ALPINE_MIRROR_VAR: ${{ vars.ALPINE_MIRROR }}
+      PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7
+    steps:
+      - name: Checkout
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraHeader="Authorization: basic $auth" \
+            fetch -q --depth=1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+
+      # Same tags as the GitHub workflow's docker/metadata-action:
+      # main -> latest, v1.2.3 -> 1.2.3 and 1.2 (not for pre-releases),
+      # always sha-<short sha>. Every tag goes to Gitea and, if set, Harbor.
+      - name: Image name and tags
+        run: |
+          registry=${GITHUB_SERVER_URL#*://}
+          registry=${registry%/}
+          images="$registry/$(echo "$GITHUB_REPOSITORY" | tr 'A-Z' 'a-z')"
+          if [ -n "$HARBOR_IMAGE" ]; then
+            images="$images $(echo "${HARBOR_IMAGE%/}" | tr 'A-Z' 'a-z')"
+          fi
+          versions="sha-$(echo "$GITHUB_SHA" | cut -c1-7)"
+          case "$GITHUB_REF" in
+            refs/heads/main)
+              versions="$versions latest" ;;
+            refs/tags/v*)
+              version=${GITHUB_REF#refs/tags/v}
+              versions="$versions $version"
+              case "$version" in
+                *-*) ;;
+                *) versions="$versions ${version%.*}" ;;
+              esac ;;
+          esac
+          tags=
+          for image in $images; do
+            for v in $versions; do tags="$tags $image:$v"; done
+          done
+          tags=${tags# }
+          echo "REGISTRY=$registry" >> "$GITHUB_ENV"
+          echo "TAGS=$tags" >> "$GITHUB_ENV"
+          echo "tags: $tags"
+
+      - name: Docker
+        run: |
+          docker version
+          docker buildx version
+
+      - name: Log in to the registry
+        run: |
+          if [ -z "$REGISTRY_TOKEN" ]; then
+            echo "::error::secret REGISTRY_TOKEN is not set: add an access token of $REGISTRY_USER with write:package scope under the repository's Settings -> Actions -> Secrets"
+            exit 1
+          fi
+          echo "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+
+      - name: Log in to Harbor
+        run: |
+          if [ -z "$HARBOR_IMAGE" ]; then
+            echo "variable HARBOR_IMAGE is not set, not pushing to Harbor"
+            exit 0
+          fi
+          if [ -z "$HARBOR_USER" ] || [ -z "$HARBOR_TOKEN" ]; then
+            echo "::error::HARBOR_IMAGE is set, but variable HARBOR_USER or secret HARBOR_TOKEN is not"
+            exit 1
+          fi
+          echo "$HARBOR_TOKEN" | docker login "${HARBOR_IMAGE%%/*}" -u "$HARBOR_USER" --password-stdin
+
+      # The build stage cross-compiles natively; QEMU is only needed for the
+      # final stage's `apk add` on arm. Registers binfmt on the runner host.
+      - name: QEMU
+        run: docker run --rm --privileged tonistiigi/binfmt --install arm64,arm
+
+      # Build with the runner host daemon's own builder (buildx "docker"
+      # driver), not a separate BuildKit container: base images are then
+      # pulled through the daemon's registry mirrors and proxy, and the
+      # layer cache stays in the daemon between jobs. Multi-platform builds
+      # with this driver need the daemon's containerd image store. --pull
+      # checks for newer base images instead of reusing the daemon's copies,
+      # so Alpine and Go security fixes get in.
+      - name: Build and push
+        id: build
+        run: |
+          if ! docker info -f '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter; then
+            echo "::error::the runner host's Docker daemon must use the containerd image store to build $PLATFORMS"
+            exit 1
+          fi
+          alpine_mirror=${ALPINE_MIRROR_VAR:-${ALPINE_MIRROR:-}}
+          echo "Alpine packages from: ${alpine_mirror:-dl-cdn.alpinelinux.org (official)}"
+          set --
+          for tag in $TAGS; do set -- "$@" --tag "$tag"; done
+          docker buildx build --builder default --pull \
+            --platform "$PLATFORMS" \
+            --file dockerfile \
+            --build-arg GOPROXY="$GOPROXY" \
+            --build-arg ALPINE_MIRROR="$alpine_mirror" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --metadata-file "$RUNNER_TEMP/build-metadata.json" \
+            "$@" --push .
+          # The pushed manifest list's digest, the same in every registry.
+          digest=$(sed -n 's/.*"containerimage.digest": *"\(sha256:[0-9a-f]*\)".*/\1/p' \
+            "$RUNNER_TEMP/build-metadata.json")
+          if [ -z "$digest" ]; then
+            echo "::error::no image digest in the build metadata"
+            exit 1
+          fi
+          echo "digest: $digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Log out
+        if: always()
+        run: |
+          docker logout "$REGISTRY" || true
+          if [ -n "$HARBOR_IMAGE" ]; then docker logout "${HARBOR_IMAGE%%/*}" || true; fi
+
+  # Signs the Harbor image by digest, so every tag of it shows as signed.
+  # cosign is built from source through GOPROXY: the runner cannot reliably
+  # download its releases from GitHub or ghcr.io. Pinned to v2, whose
+  # `.sig` signatures Harbor recognizes (v3 defaults to a newer format).
+  sign:
+    needs: image
+    runs-on: ubuntu-latest
+    env:
+      COSIGN_VERSION: v2.6.6
+      DIGEST: ${{ needs.image.outputs.digest }}
+      HARBOR_IMAGE: ${{ vars.HARBOR_IMAGE }}
+      HARBOR_USER: ${{ vars.HARBOR_USER }}
+      HARBOR_TOKEN: ${{ secrets.HARBOR_TOKEN }}
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+    steps:
+      - name: Check settings
+        id: check
+        run: |
+          if [ -z "$HARBOR_IMAGE" ] || [ -z "$COSIGN_PRIVATE_KEY" ]; then
+            echo "variable HARBOR_IMAGE or secret COSIGN_PRIVATE_KEY is not set, not signing"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$COSIGN_PASSWORD" ]; then
+            echo "::error::COSIGN_PRIVATE_KEY is set, but secret COSIGN_PASSWORD is not"
+            exit 1
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      # Building cosign takes minutes (264 modules, cloud KMS SDKs included),
+      # so build it with the runner host daemon's builder: the layer stays
+      # cached there and is only rebuilt when COSIGN_VERSION or GOPROXY
+      # changes. Static (CGO_ENABLED=0), so it runs in any job container.
+      - name: Install cosign
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          docker buildx build --builder default \
+            --build-arg COSIGN_VERSION="$COSIGN_VERSION" \
+            --build-arg GOPROXY="$GOPROXY" \
+            --output type=local,dest="$RUNNER_TEMP/cosign" - <<'EOF'
+          FROM golang:1.27 AS build
+          ARG COSIGN_VERSION
+          ARG GOPROXY
+          RUN CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" \
+              "github.com/sigstore/cosign/v2/cmd/cosign@${COSIGN_VERSION}"
+          FROM scratch
+          COPY --from=build /go/bin/cosign /cosign
+          EOF
+          install -m 0755 "$RUNNER_TEMP/cosign/cosign" /usr/local/bin/cosign
+          cosign version
+
+      # cosign reads registry credentials from the Docker config file;
+      # writing it keeps the token off the command line.
+      - name: Sign
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          image=$(echo "${HARBOR_IMAGE%/}" | tr 'A-Z' 'a-z')
+          mkdir -p "$HOME/.docker"
+          auth=$(printf '%s:%s' "$HARBOR_USER" "$HARBOR_TOKEN" | base64 -w0)
+          printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${image%%/*}" "$auth" \
+            > "$HOME/.docker/config.json"
+          cosign sign --yes --tlog-upload=false \
+            --key env://COSIGN_PRIVATE_KEY "$image@$DIGEST"
+          rm -f "$HOME/.docker/config.json"

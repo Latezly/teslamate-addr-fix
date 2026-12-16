@@ -174,7 +174,7 @@ Of course you can use docker separately to run this tool, but since the tool has
 
 - Q: How do I build the image from source in docker compose (e.g. when the published image is outdated)?
 
-	A: Replace `image:` with a `build:` section. `pull_policy: build` keeps `docker compose pull` from trying to pull the locally built image. If `proxy.golang.org` is unreachable (e.g. in mainland China), set the `GOPROXY` build arg to a mirror:
+	A: Replace `image:` with a `build:` section. `pull_policy: build` keeps `docker compose pull` from trying to pull the locally built image. If `proxy.golang.org` is unreachable (e.g. in mainland China), set the `GOPROXY` build arg to a mirror, and `ALPINE_MIRROR` to an Alpine package mirror if the Alpine CDN is slow:
 
 	```
 	teslamate-addr-fix:
@@ -183,6 +183,7 @@ Of course you can use docker separately to run this tool, but since the tool has
 	    dockerfile: dockerfile
 	    args:
 	      - GOPROXY=https://goproxy.cn,direct
+	      - ALPINE_MIRROR=https://mirrors.aliyun.com/alpine
 	  image: teslamate-addr-fix:local
 	  pull_policy: build
 	  ...

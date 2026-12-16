@@ -175,7 +175,7 @@
 
 - Q: 如何在 docker compose 中从源码构建镜像 (例如发布的镜像版本较旧)?
 
-	A: 把 `image:` 换成 `build:` 配置. `pull_policy: build` 可避免 `docker compose pull` 去拉取本地构建的镜像. 如果访问不了 `proxy.golang.org` (例如在中国大陆), 通过 `GOPROXY` 构建参数指定镜像源:
+	A: 把 `image:` 换成 `build:` 配置. `pull_policy: build` 可避免 `docker compose pull` 去拉取本地构建的镜像. 如果访问不了 `proxy.golang.org` (例如在中国大陆), 通过 `GOPROXY` 构建参数指定镜像源; Alpine 官方源较慢时, 可通过 `ALPINE_MIRROR` 指定 Alpine 软件包镜像源:
 
 	```
 	teslamate-addr-fix:
@@ -184,6 +184,7 @@
 	    dockerfile: dockerfile
 	    args:
 	      - GOPROXY=https://goproxy.cn,direct
+	      - ALPINE_MIRROR=https://mirrors.aliyun.com/alpine
 	  image: teslamate-addr-fix:local
 	  pull_policy: build
 	  ...
